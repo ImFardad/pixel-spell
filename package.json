@@ -1,0 +1,21 @@
+{
+  "name": "pixelpy-spellstack",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "server": "node server/index.mjs",
+    "dev:all": "concurrently \"npm run server\" \"npm run dev\"",
+    "build": "tsc --noEmit && vite build",
+    "assets": "python tools/build_assets.py"
+  },
+  "dependencies": {
+    "ws": "^8.18.0"
+  },
+  "devDependencies": {
+    "concurrently": "^9.1.2",
+    "typescript": "^5.8.2",
+    "vite": "^6.2.0"
+  }
+}
