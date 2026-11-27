@@ -1,15 +1,17 @@
 import type { PixelFxInstance } from "@pixelfx/core/index.js";
-import type {
-  CrystalAnchor,
-  CrystalAnchors,
-  CrystalColor,
-  LoadedStack,
-  StackRenderer,
+import {
+  HAT_COLORS,
+  type CrystalAnchor,
+  type CrystalAnchors,
+  type CrystalColor,
+  type LoadedStack,
+  type StackRenderer,
 } from "../engine/stackRenderer";
 import type { VfxManager } from "../engine/vfx";
 import { MiniDemon } from "./demon";
+import type { DamageKind, DamageableTarget } from "./dummy";
+import type { ChannelKind, NetHandState, NetPlayerSnapshot, NetWizardAction } from "./net";
 import type { ProjectileManager } from "./projectiles";
-import type { StrawDummy } from "./dummy";
 import type { SmokeInteractor, SmokeManager } from "./smoke";
 import type { StoneWall } from "./wall";
 import {
@@ -41,6 +43,12 @@ export interface CastStacks {
   left: LoadedStack[];
   right: LoadedStack[];
   both: LoadedStack[];
+  skyLeft: LoadedStack[];
+  skyRight: LoadedStack[];
+  skyBoth: LoadedStack[];
+  lobLeft: LoadedStack[];
+  lobRight: LoadedStack[];
+  lobBoth: LoadedStack[];
 }
 
 export interface HandHudState {
@@ -69,9 +77,20 @@ interface HandState {
   chargeLevel: number;
   cooldown: number;
   poseTimer: number;
+  moltenThrowTimer: number;
+  moltenThrowFromCharge: boolean;
+  arcanaFlickTimer: number;
+  arcanaFlickSign: number;
+  ringSpinTimer: number;
+  ringSpinPending: boolean;
+  ringSpinCharge: number;
   chargeFx: PixelFxInstance | null;
   beamFx: PixelFxInstance | null;
   flameFx: PixelFxInstance | null;
+  pourFx: PixelFxInstance | null;
+  pourTimer: number;
+  pourLastWx: number;
+  pourLastWy: number;
   sparkFx: PixelFxInstance | null;
   curveRawPoints: Array<{ sx: number; sy: number }>;
   curveLocked: boolean;
@@ -86,6 +105,17 @@ interface Afterimage {
   spacing: number;
   life: number;
   maxLife: number;
+}
+
+interface RemotePoseSample {
+  t: number;
+  wx: number;
+  wy: number;
+  vwx: number;
+  vwy: number;
+  vx: number;
+  vy: number;
+  turn: number;
 }
 
 function wrapAngle(a: number): number {
@@ -111,16 +141,33 @@ function createHandState(initialSpell: SpellId): HandState {
     chargeLevel: 0,
     cooldown: 0,
     poseTimer: 0,
+    moltenThrowTimer: 0,
+    moltenThrowFromCharge: false,
+    arcanaFlickTimer: 0,
+    arcanaFlickSign: 1,
+    ringSpinTimer: 0,
+    ringSpinPending: false,
+    ringSpinCharge: 0,
     chargeFx: null,
     beamFx: null,
     flameFx: null,
+    pourFx: null,
+    pourTimer: 0,
+    pourLastWx: 0,
+    pourLastWy: 0,
     sparkFx: null,
     curveRawPoints: [],
     curveLocked: false,
   };
 }
 
-export class Wizard {
+export class Wizard implements DamageableTarget {
+  playerId: string;
+  label: string;
+  hatColorIndex = Math.floor(Math.random() * HAT_COLORS.length);
+  isRemote: boolean;
+  onAction?: (action: NetWizardAction) => void;
+
   /** Ground-plane tile coordinates inside the isometric diamond [-half, +half]. */
   wx: number;
   wy: number;
@@ -133,9 +180,35 @@ export class Wizard {
 
   /** Tile margin from outer edge of the isometric platform. */
   readonly tileMargin = 0.72;
+  readonly radius = 0.42;
   readonly maxSpeed = 112;
   readonly accel = 980;
   readonly friction = 11;
+
+  readonly maxHp = 250;
+  hp = 250;
+  private trailingHp = 250;
+  private hitFlash = 0;
+  private shockTimer = 0;
+  private burnTimer = 0;
+  private burnTickTimer = 0;
+  private burnTickDamage = 0;
+  private slowTimer = 0;
+  private slowFactor = 1;
+  private hitRegenDelay = 0;
+  private damageNumbers: Array<{
+    value: number;
+    kind: DamageKind;
+    life: number;
+    maxLife: number;
+    ox: number;
+    oy: number;
+    isHeavy: boolean;
+  }> = [];
+
+  private remoteBuffer: RemotePoseSample[] = [];
+  private remoteClockOffset: number | null = null;
+  private readonly remoteInterpDelayMs = 68;
 
   readonly blinkDistance = 92;
   readonly blinkMaxCooldown = 1.4;
@@ -165,11 +238,17 @@ export class Wizard {
   readonly demonMaxCooldown = 2.2;
   demonCooldown = 0;
   private demons: MiniDemon[] = [];
-  private shiftAbility: ShiftAbilityId = "blink";
+  private shiftAbility: ShiftAbilityId = "none";
 
-  private leftHand: HandState = createHandState("fireball");
-  private rightHand: HandState = createHandState("fireball");
+  private leftHand: HandState = createHandState("none");
+  private rightHand: HandState = createHandState("none");
   private dualFlameSmokeAcc = 0;
+  private prevTurn = 0;
+  private prevVx = 0;
+  private prevVy = 0;
+  private turnRate = 0;
+  private jerkFx = 0;
+  private jerkFy = 0;
 
   private readonly blinkAnimDuration = 0.095;
   private readonly blinkColorDuration = 0.26;
@@ -188,6 +267,9 @@ export class Wizard {
   private afterimages: Afterimage[] = [];
 
   private readonly lobThrowDuration = 0.34;
+  private readonly moltenThrowDuration = 0.36;
+  private readonly arcanaFlickDuration = 0.28;
+  private readonly ringSpinDuration = 0.22;
   private lobThrowTimer = 0;
   private lobThrowDirFx = 0;
   private lobThrowDirFy = 0;
@@ -197,6 +279,12 @@ export class Wizard {
     castLeft?: CrystalAnchors;
     castRight?: CrystalAnchors;
     castBoth?: CrystalAnchors;
+    skyLeft?: CrystalAnchors;
+    skyRight?: CrystalAnchors;
+    skyBoth?: CrystalAnchors;
+    lobLeft?: CrystalAnchors;
+    lobRight?: CrystalAnchors;
+    lobBoth?: CrystalAnchors;
   } = {};
 
   setCrystalAnchors(
@@ -204,13 +292,51 @@ export class Wizard {
     castLeft: CrystalAnchors | undefined,
     castRight: CrystalAnchors | undefined,
     castBoth: CrystalAnchors | undefined,
+    skyLeft?: CrystalAnchors,
+    skyRight?: CrystalAnchors,
+    skyBoth?: CrystalAnchors,
+    lobLeft?: CrystalAnchors,
+    lobRight?: CrystalAnchors,
+    lobBoth?: CrystalAnchors,
   ): void {
-    this.crystalAnchors = { idle, castLeft, castRight, castBoth };
+    this.crystalAnchors = {
+      idle,
+      castLeft,
+      castRight,
+      castBoth,
+      skyLeft,
+      skyRight,
+      skyBoth,
+      lobLeft,
+      lobRight,
+      lobBoth,
+    };
   }
 
-  constructor(startWx = 0, startWy = 0) {
+  constructor(
+    startWx = 0,
+    startWy = 0,
+    playerId = "local",
+    isRemote = false,
+    label = "P1",
+  ) {
     this.wx = startWx;
     this.wy = startWy;
+    this.playerId = playerId;
+    this.isRemote = isRemote;
+    this.label = label;
+  }
+
+  get ownerId(): string {
+    return this.playerId;
+  }
+
+  get isCloakedTarget(): boolean {
+    return this.isCloaked;
+  }
+
+  get isAlive(): boolean {
+    return true;
   }
 
   get sx(): number {
@@ -241,6 +367,18 @@ export class Wizard {
     return this.demons;
   }
 
+  private emitLoadout(): void {
+    if (this.isRemote) return;
+    this.onAction?.({
+      kind: "loadout",
+      leftSpell: this.leftHand.spell,
+      leftMode: this.getHandMode("left")?.id ?? null,
+      rightSpell: this.rightHand.spell,
+      rightMode: this.getHandMode("right")?.id ?? null,
+      shiftAbility: this.shiftAbility,
+    });
+  }
+
   setShiftAbility(id: ShiftAbilityId, vfx?: VfxManager): void {
     this.shiftAbility = id;
     this.isCloaked = false;
@@ -260,6 +398,7 @@ export class Wizard {
     if (id === "none") {
       this.blinkCooldown = 0;
     }
+    this.emitLoadout();
   }
 
   private spawnCloakSparkles(world: IsoWorld, vfx: VfxManager, count: number): void {
@@ -303,6 +442,9 @@ export class Wizard {
     }
     this.cloakTimer = 0;
     this.spawnCloakSparkles(world, vfx, 14);
+    if (!this.isRemote) {
+      this.onAction?.({ kind: "cloak", active: false, wx: this.wx, wy: this.wy });
+    }
   }
 
   getHandMode(side: HandSide): SpellModeDef | null {
@@ -336,6 +478,7 @@ export class Wizard {
       this.getHandCrystalColor(side),
       pos.isInFront ? this.sy + 2 : this.sy - 1,
     );
+    this.emitLoadout();
     return modes[hand.modeIndex];
   }
 
@@ -368,11 +511,14 @@ export class Wizard {
       hand.flameFx.options.active = false;
       hand.flameFx.stop();
     }
+    if (hand.pourFx && vfx) vfx.removeFx(hand.pourFx);
     if (hand.sparkFx && vfx) vfx.removeFx(hand.sparkFx);
     hand.chargeFx = null;
     hand.beamFx = null;
     hand.flameFx = null;
+    hand.pourFx = null;
     hand.sparkFx = null;
+    hand.pourTimer = 0;
     hand.isCharging = false;
     hand.isChanneling = false;
     hand.beamTimer = 0;
@@ -380,8 +526,126 @@ export class Wizard {
     hand.grabbedOrbId = null;
     hand.chargeLevel = 0;
     hand.poseTimer = 0;
+    hand.ringSpinPending = false;
+    hand.ringSpinTimer = 0;
+    hand.ringSpinCharge = 0;
     hand.curveRawPoints = [];
     hand.curveLocked = false;
+    this.emitLoadout();
+  }
+
+  takeDamage(
+    amount: number,
+    hitDirFx: number,
+    hitDirFy: number,
+    isHeavy: boolean,
+    kind: DamageKind = "fire",
+  ): void {
+    const dmg = Math.max(1, Math.round(amount));
+    this.hp = Math.max(1, this.hp - dmg);
+    this.hitFlash = isHeavy ? 0.16 : 0.11;
+    this.hitRegenDelay = 2.8;
+    if (kind === "lightning") {
+      this.shockTimer = Math.max(this.shockTimer, isHeavy ? 0.32 : 0.2);
+    }
+    const kbScale = isHeavy ? 135 : 68;
+    if (!this.isRemote && this.blinkAnimTime <= 0 && this.timeRewindAnimTime <= 0) {
+      this.vx += hitDirFx * kbScale;
+      this.vy += hitDirFy * kbScale;
+    }
+    this.damageNumbers.push({
+      value: dmg,
+      kind,
+      life: 0,
+      maxLife: 0.72,
+      ox: (Math.random() - 0.5) * 9,
+      oy: -29 - Math.random() * 5,
+      isHeavy,
+    });
+  }
+
+  applyBurn(duration: number, tickDamage: number): void {
+    this.burnTimer = Math.max(this.burnTimer, duration);
+    this.burnTickDamage = Math.max(this.burnTickDamage, tickDamage);
+    this.burnTickTimer = Math.min(this.burnTickTimer, 0.35);
+  }
+
+  applySlow(duration: number, factor: number): void {
+    this.slowTimer = Math.max(this.slowTimer, duration);
+    this.slowFactor = Math.min(this.slowFactor, factor);
+  }
+
+  private updateCombatStatus(dt: number, world: IsoWorld): void {
+    if (this.hitFlash > 0) this.hitFlash = Math.max(0, this.hitFlash - dt);
+    if (this.slowTimer > 0) {
+      this.slowTimer = Math.max(0, this.slowTimer - dt);
+      if (this.slowTimer <= 0) this.slowFactor = 1;
+      if (Math.random() < dt * 10) {
+        const pos = worldToScreen(this.wx, this.wy);
+        world.spawnDust(
+          pos.sx + (Math.random() - 0.5) * 8,
+          pos.sy - 2,
+          (Math.random() - 0.5) * 10,
+          -6 - Math.random() * 8,
+          Math.random() < 0.5 ? "#8eff52" : "#34cf42",
+        );
+      }
+    }
+    if (this.shockTimer > 0) {
+      this.shockTimer = Math.max(0, this.shockTimer - dt);
+      if (Math.random() < dt * 24) {
+        const pos = worldToScreen(this.wx, this.wy);
+        world.spawnDust(
+          pos.sx + (Math.random() - 0.5) * 8,
+          pos.sy - 6 - Math.random() * 14,
+          (Math.random() - 0.5) * 28,
+          -14 - Math.random() * 16,
+          Math.random() < 0.45 ? "#ffffff" : "#8eeaff",
+        );
+      }
+    }
+
+    if (this.burnTimer > 0) {
+      this.burnTimer = Math.max(0, this.burnTimer - dt);
+      this.burnTickTimer -= dt;
+      if (Math.random() < dt * 16) {
+        const pos = worldToScreen(this.wx, this.wy);
+        world.spawnDust(
+          pos.sx + (Math.random() - 0.5) * 7,
+          pos.sy - 5 - Math.random() * 12,
+          (Math.random() - 0.5) * 14,
+          -18 - Math.random() * 16,
+          Math.random() < 0.45 ? "#ffcf52" : "#ff6820",
+        );
+      }
+      if (this.burnTickTimer <= 0) {
+        this.burnTickTimer = 0.55;
+        if (this.burnTickDamage > 0 && !this.isRemote) {
+          this.takeDamage(this.burnTickDamage, 0, 0, false, "burn");
+        }
+      }
+    } else {
+      this.burnTickDamage = 0;
+    }
+
+    if (this.hitRegenDelay > 0) {
+      this.hitRegenDelay = Math.max(0, this.hitRegenDelay - dt);
+    } else if (!this.isRemote && this.hp < this.maxHp) {
+      this.hp = Math.min(this.maxHp, this.hp + 16 * dt);
+    }
+
+    if (this.trailingHp > this.hp) {
+      this.trailingHp = Math.max(this.hp, this.trailingHp - 55 * dt);
+    } else {
+      this.trailingHp = this.hp;
+    }
+
+    for (let i = this.damageNumbers.length - 1; i >= 0; i--) {
+      this.damageNumbers[i].life += dt;
+      if (this.damageNumbers[i].life >= this.damageNumbers[i].maxLife) {
+        this.damageNumbers.splice(i, 1);
+      }
+    }
   }
 
   getBeamSmokeInteractors(): SmokeInteractor[] {
@@ -425,7 +689,7 @@ export class Wizard {
 
   private clampToArena(
     world: IsoWorld,
-    dummies: readonly StrawDummy[],
+    dummies: readonly DamageableTarget[],
     walls: readonly StoneWall[],
   ): void {
     const limit = world.half - this.tileMargin;
@@ -433,7 +697,7 @@ export class Wizard {
     this.wy = Math.max(-limit, Math.min(limit, this.wy));
 
     for (const d of dummies) {
-      if (!d.isAlive) continue;
+      if (!d.isAlive || d.ownerId === this.playerId || d.isSolid === false) continue;
       const dx = this.wx - d.wx;
       const dy = this.wy - d.wy;
       const dist = Math.hypot(dx, dy);
@@ -461,9 +725,86 @@ export class Wizard {
     this.wy = Math.max(-limit, Math.min(limit, this.wy));
   }
 
+  private isSkyPose(side: HandSide): boolean {
+    const hand = side === "left" ? this.leftHand : this.rightHand;
+    return (
+      hand.spell === "lightning" &&
+      this.getHandMode(side)?.id === "sky_strike" &&
+      (hand.isCharging || hand.poseTimer > 0)
+    );
+  }
+
+  private isOverhandLobMode(spell: SpellId, modeId?: SpellModeId | null): boolean {
+    return (
+      (spell === "fireball" && modeId === "molten_lob") ||
+      (spell === "venom" && (modeId === "acid_flask" || modeId === "miasma_flask"))
+    );
+  }
+
+  private getMoltenArmStage(side: HandSide): "none" | "back" | "overhead" | "forward" {
+    const hand = side === "left" ? this.leftHand : this.rightHand;
+    if (hand.isCharging && this.isOverhandLobMode(hand.spell, this.getHandMode(side)?.id)) {
+      return "back";
+    }
+    if (hand.moltenThrowTimer > 0) {
+      const p = 1 - hand.moltenThrowTimer / this.moltenThrowDuration;
+      if (!hand.moltenThrowFromCharge && p < 0.18) return "back";
+      if (p < (hand.moltenThrowFromCharge ? 0.28 : 0.4)) return "overhead";
+      return "forward";
+    }
+    return "none";
+  }
+
+  private getVisualTurn(): number {
+    let twist = 0;
+    for (const side of ["left", "right"] as const) {
+      const hand = side === "left" ? this.leftHand : this.rightHand;
+      const sign = side === "left" ? -1 : 1;
+      if (hand.isCharging && this.isOverhandLobMode(hand.spell, this.getHandMode(side)?.id)) {
+        twist += sign * (0.18 + 0.22 * hand.chargeLevel);
+      } else if (hand.moltenThrowTimer > 0) {
+        const p = 1 - hand.moltenThrowTimer / this.moltenThrowDuration;
+        if (p < 0.28) {
+          const u = p / 0.28;
+          twist += sign * 0.32 * Math.cos(u * Math.PI * 0.5);
+        } else {
+          const u = (p - 0.28) / 0.72;
+          const swing =
+            u < 0.25 ? Math.sin((u / 0.25) * Math.PI * 0.5) : Math.pow(1 - (u - 0.25) / 0.75, 1.6);
+          twist -= sign * 0.28 * swing;
+        }
+      } else if (hand.ringSpinTimer > 0) {
+        const p = 1 - hand.ringSpinTimer / this.ringSpinDuration;
+        const eased = Math.pow(p, 0.85);
+        const spinSign = side === "left" ? -1 : 1;
+        twist += spinSign * Math.PI * 2 * eased;
+      } else if (hand.arcanaFlickTimer > 0) {
+        const p = 1 - hand.arcanaFlickTimer / this.arcanaFlickDuration;
+        if (p < 0.28) {
+          const u = p / 0.28;
+          const flick = Math.sin(u * Math.PI - Math.PI * 0.5);
+          // Start coiled (+0.40) and whip smoothly across 0 to follow-through (-0.56)
+          twist += hand.arcanaFlickSign * (0.4 - 0.96 * ((flick + 1) * 0.5));
+        } else {
+          const u = (p - 0.28) / 0.72;
+          twist -= hand.arcanaFlickSign * 0.56 * Math.pow(1 - u, 1.7);
+        }
+      } else if (
+        hand.isCharging &&
+        hand.spell === "arcana" &&
+        (this.getHandMode(side)?.id === "curve_card" ||
+          this.getHandMode(side)?.id === "recall_blade")
+      ) {
+        const coilSign = this.getHandMode(side)?.id === "curve_card" ? -sign : sign;
+        twist += coilSign * (0.24 + 0.24 * hand.chargeLevel);
+      }
+    }
+    return this.turn + twist;
+  }
+
   /**
    * Computes the exact world-plane and screen-space tip of the raised left or right fist
-   * matching StackRenderer's slice transform (z = 17.5).
+   * matching StackRenderer's slice transform (z = 17.5, z = 24.2 cocked back, or z = 32.0 skyward).
    */
   private getHandTip(side: HandSide): {
     wx: number;
@@ -473,11 +814,56 @@ export class Wizard {
     screenSy: number;
     zHeight: number;
   } {
-    const lx = side === "left" ? 8.2 : -8.2;
-    const ly = 10.6;
-    const zSlice = 17.5;
-    const ct = Math.cos(this.turn);
-    const st = Math.sin(this.turn);
+    const moltenStage = this.getMoltenArmStage(side);
+    const isSky = this.isSkyPose(side) || moltenStage === "overhead";
+    const isBack = moltenStage === "back";
+    const lx = isBack
+      ? side === "left"
+        ? 9.2
+        : -9.2
+      : isSky
+        ? side === "left"
+          ? 9.0
+          : -9.0
+        : side === "left"
+          ? 8.2
+          : -8.2;
+    const ly = isBack ? -9.4 : isSky ? 1.4 : 10.6;
+    const zSlice = isBack ? 24.2 : isSky ? 32.0 : 17.5;
+    const hand = side === "left" ? this.leftHand : this.rightHand;
+    const isLobCharge =
+      hand.isCharging && this.isOverhandLobMode(hand.spell, this.getHandMode(side)?.id);
+    const chargeLift = isLobCharge ? 0.5 + hand.chargeLevel * 0.8 : 0;
+    return this.computeTipFromLocal(lx, ly, zSlice, this.getVisualTurn(), chargeLift);
+  }
+
+  private getMoltenReleaseTip(side: HandSide): {
+    wx: number;
+    wy: number;
+    groundSy: number;
+    screenSx: number;
+    screenSy: number;
+    zHeight: number;
+  } {
+    return this.computeTipFromLocal(side === "left" ? 9.0 : -9.0, 2.4, 32.0, this.turn, 0);
+  }
+
+  private computeTipFromLocal(
+    lx: number,
+    ly: number,
+    zSlice: number,
+    turn: number,
+    extraLift: number,
+  ): {
+    wx: number;
+    wy: number;
+    groundSy: number;
+    screenSx: number;
+    screenSy: number;
+    zHeight: number;
+  } {
+    const ct = Math.cos(turn);
+    const st = Math.sin(turn);
     const rotX = lx * ct - ly * st;
     const rotY = lx * st + ly * ct;
 
@@ -486,12 +872,8 @@ export class Wizard {
     const tiltFactor = zSlice / 35;
 
     const speedRatio = Math.min(1, Math.hypot(this.vx, this.vy) / this.maxSpeed);
-    const hand = side === "left" ? this.leftHand : this.rightHand;
-    const isMoltenCharge =
-      hand.isCharging && this.getHandMode(side)?.id === "molten_lob";
-    const chargeLift = isMoltenCharge ? 1.2 + hand.chargeLevel * 2.0 : 0;
     const hopY =
-      (speedRatio > 0.05 ? Math.abs(Math.sin(this.walkPhase)) * 1.4 : 0.35) + chargeLift;
+      (speedRatio > 0.05 ? Math.abs(Math.sin(this.walkPhase)) * 1.4 : 0.35) + extraLift;
     const zHeight = zSlice + hopY;
 
     const offsetTile = screenToWorld(rotX + tiltX * tiltFactor, rotY * ISO_SQUASH + tiltY * tiltFactor);
@@ -514,10 +896,22 @@ export class Wizard {
     screenSy: number;
     isInFront: boolean;
   } {
+    const leftStage = this.getMoltenArmStage("left");
+    const rightStage = this.getMoltenArmStage("right");
+    const backLeft = leftStage === "back";
+    const backRight = rightStage === "back";
+    const skyLeft = this.isSkyPose("left") || leftStage === "overhead";
+    const skyRight = this.isSkyPose("right") || rightStage === "overhead";
     const castingLeft = this.leftHand.poseTimer > 0;
     const castingRight = this.rightHand.poseTimer > 0;
     let anchors: CrystalAnchors | undefined;
-    if (castingLeft && castingRight) anchors = this.crystalAnchors.castBoth;
+    if (backLeft && backRight) anchors = this.crystalAnchors.lobBoth ?? this.crystalAnchors.castBoth;
+    else if (backLeft) anchors = this.crystalAnchors.lobLeft ?? this.crystalAnchors.castLeft;
+    else if (backRight) anchors = this.crystalAnchors.lobRight ?? this.crystalAnchors.castRight;
+    else if (skyLeft && skyRight) anchors = this.crystalAnchors.skyBoth ?? this.crystalAnchors.castBoth;
+    else if (skyLeft) anchors = this.crystalAnchors.skyLeft ?? this.crystalAnchors.castLeft;
+    else if (skyRight) anchors = this.crystalAnchors.skyRight ?? this.crystalAnchors.castRight;
+    else if (castingLeft && castingRight) anchors = this.crystalAnchors.castBoth;
     else if (castingLeft) anchors = this.crystalAnchors.castLeft;
     else if (castingRight) anchors = this.crystalAnchors.castRight;
     else anchors = this.crystalAnchors.idle;
@@ -529,8 +923,9 @@ export class Wizard {
         : anchors.right
       : { lx: side === "left" ? 8.2 : -8.2, ly: 10.6, lz: 17.5 };
 
-    const ct = Math.cos(this.turn);
-    const st = Math.sin(this.turn);
+    const turn = this.getVisualTurn();
+    const ct = Math.cos(turn);
+    const st = Math.sin(turn);
     const rotX = anchor.lx * ct - anchor.ly * st;
     const rotY = anchor.lx * st + anchor.ly * ct;
     const tiltX = (this.vx / this.maxSpeed) * 1.15;
@@ -557,13 +952,15 @@ export class Wizard {
     world: IsoWorld,
     vfx: VfxManager,
     projectiles: ProjectileManager,
-    dummies: readonly StrawDummy[],
+    dummies: readonly DamageableTarget[],
     walls: readonly StoneWall[],
     mouseWorldSx: number,
     mouseWorldSy: number,
     onShake: (mag: number) => void,
     smoke?: SmokeManager,
   ): void {
+    this.updateCombatStatus(dt, world);
+
     // 1) Screen-space input normalized in un-squashed isometric ground plane
     let ix = (input.right ? 1 : 0) - (input.left ? 1 : 0);
     let iy = (input.down ? 1 : 0) - (input.up ? 1 : 0);
@@ -583,9 +980,11 @@ export class Wizard {
       this.lobThrowTimer = Math.max(0, this.lobThrowTimer - dt);
     }
 
+    const isLobMode = (id?: SpellModeId): boolean =>
+      id === "molten_lob" || id === "acid_flask" || id === "miasma_flask";
     const chargingMolten =
-      (this.leftHand.isCharging && this.getHandMode("left")?.id === "molten_lob") ||
-      (this.rightHand.isCharging && this.getHandMode("right")?.id === "molten_lob");
+      (this.leftHand.isCharging && isLobMode(this.getHandMode("left")?.id)) ||
+      (this.rightHand.isCharging && isLobMode(this.getHandMode("right")?.id));
     const streamingFlame =
       (this.leftHand.isChanneling && Boolean(this.leftHand.flameFx)) ||
       (this.rightHand.isChanneling && Boolean(this.rightHand.flameFx));
@@ -594,7 +993,9 @@ export class Wizard {
       : streamingFlame
         ? this.maxSpeed * 0.88
         : this.maxSpeed;
-    const effectiveMaxSpeed = this.timeDeployTimer > 0 ? baseMaxSpeed * 0.55 : baseMaxSpeed;
+    const effectiveMaxSpeed =
+      (this.timeDeployTimer > 0 ? baseMaxSpeed * 0.55 : baseMaxSpeed) *
+      (this.slowTimer > 0 ? this.slowFactor : 1);
 
     // Active multi-frame Blink zip
     if (this.blinkAnimTime > 0) {
@@ -780,6 +1181,7 @@ export class Wizard {
         this.isCloaked = true;
         this.cloakTimer = this.cloakMaxDuration;
         this.spawnCloakSparkles(world, vfx, 16);
+        this.onAction?.({ kind: "cloak", active: true, wx: this.wx, wy: this.wy });
       }
     } else if (input.shiftPressed && this.shiftAbility === "timeback") {
       if (
@@ -796,6 +1198,7 @@ export class Wizard {
         }
         this.timeMarkFx = vfx.spawnTimeMark(this.sx, this.sy, this.timeDeployDuration);
         vfx.spawnTimeSpark(this.sx, this.sy, 0.55);
+        this.onAction?.({ kind: "timeback_mark", wx: this.wx, wy: this.wy });
       } else if (this.timeMarkActive && this.timeRewindAnimTime <= 0) {
         this.cancelHandCharge(this.leftHand, vfx);
         this.cancelHandCharge(this.rightHand, vfx);
@@ -807,6 +1210,15 @@ export class Wizard {
         this.timeMarkActive = false;
         this.timeCooldown = this.timeMaxCooldown;
         vfx.spawnTimeSpark(this.sx, this.sy, 0.85);
+        this.onAction?.({
+          kind: "timeback_return",
+          fromWx: this.wx,
+          fromWy: this.wy,
+          toWx: this.timeMarkWx,
+          toWy: this.timeMarkWy,
+          dirFx: -Math.sin(this.turn),
+          dirFy: Math.cos(this.turn),
+        });
         onShake(2.6);
       }
     } else if (input.shiftPressed && this.shiftAbility === "demon") {
@@ -827,9 +1239,10 @@ export class Wizard {
           }
         }
 
-        const imp = new MiniDemon(swx, swy, slot);
+        const imp = new MiniDemon(swx, swy, slot, this.playerId);
         this.demons.push(imp);
         this.demonCooldown = this.demonMaxCooldown;
+        this.onAction?.({ kind: "summon_demons", wx: swx, wy: swy });
         for (let k = 0; k < 8; k++) {
           const a = (k / 8) * Math.PI * 2 + Math.random() * 0.4;
           const sp = 22 + Math.random() * 34;
@@ -845,6 +1258,18 @@ export class Wizard {
         onShake(0.9);
       }
     }
+
+    const invDt = 1 / Math.max(dt, 1e-3);
+    const instTurnRate = wrapAngle(this.turn - this.prevTurn) * invDt;
+    const instJerkFx = (this.vx - this.prevVx) * invDt;
+    const instJerkFy = (this.vy - this.prevVy) * invDt;
+    const smoothK = Math.min(1, 16 * dt);
+    this.turnRate += (instTurnRate - this.turnRate) * smoothK;
+    this.jerkFx += (instJerkFx - this.jerkFx) * smoothK;
+    this.jerkFy += (instJerkFy - this.jerkFy) * smoothK;
+    this.prevTurn = this.turn;
+    this.prevVx = this.vx;
+    this.prevVy = this.vy;
 
     // 5) Update both hands independently (LMB -> Left Hand, RMB -> Right Hand)
     this.updateHand(
@@ -894,7 +1319,8 @@ export class Wizard {
       this.breakCloak(world, vfx);
     }
 
-    this.cloakAlpha += ((this.isCloaked ? 0.18 : 1.0) - this.cloakAlpha) * Math.min(1, 12 * dt);
+    this.cloakAlpha +=
+      ((this.isCloaked ? (this.isRemote ? 0 : 0.18) : 1.0) - this.cloakAlpha) * Math.min(1, 12 * dt);
 
     // 5b) Keep crystal mode-switch sparkles anchored directly on the crystal centroid with torso occlusion
     for (const side of ["left", "right"] as const) {
@@ -994,13 +1420,21 @@ export class Wizard {
       hand.flameFx.stop();
       hand.flameFx = null;
     }
+    if (hand.pourFx) {
+      vfx.removeFx(hand.pourFx);
+      hand.pourFx = null;
+    }
     hand.isCharging = false;
     hand.isChanneling = false;
     hand.beamTimer = 0;
     hand.beamDamageTimer = 0;
+    hand.pourTimer = 0;
     hand.grabbedOrbId = null;
     hand.chargeLevel = 0;
     hand.poseTimer = 0;
+    hand.ringSpinPending = false;
+    hand.ringSpinTimer = 0;
+    hand.ringSpinCharge = 0;
     hand.curveRawPoints = [];
     hand.curveLocked = false;
   }
@@ -1028,13 +1462,13 @@ export class Wizard {
     mouseWorldSx: number,
     mouseWorldSy: number,
     world: IsoWorld,
-    dummies: readonly StrawDummy[],
+    dummies: readonly DamageableTarget[],
     walls: readonly StoneWall[],
   ): {
     targetSx: number;
     targetSy: number;
     groundSy: number;
-    lockedDummy: StrawDummy | null;
+    lockedDummy: DamageableTarget | null;
     hitWall: boolean;
   } {
     const dirFx = -Math.sin(this.turn);
@@ -1042,10 +1476,10 @@ export class Wizard {
     const maxDist = 215;
 
     // Auto-lock directly onto any visible living target within lightning strike range & aim cone
-    let bestDummy: StrawDummy | null = null;
+    let bestDummy: DamageableTarget | null = null;
     let bestScore = Infinity;
     for (const d of dummies) {
-      if (!d.isAlive) continue;
+      if (!d.isAlive || d.ownerId === this.playerId || d.isCloakedTarget) continue;
       const dxF = d.sx - this.sx;
       const dyF = (d.sy - this.sy) / ISO_SQUASH;
       const proj = dxF * dirFx + dyF * dirFy;
@@ -1369,17 +1803,25 @@ export class Wizard {
     const def = SPELLS[hand.spell];
     const mode = this.getHandMode(side);
     const charge = hand.chargeLevel;
+    const isOverhandThrow = this.isOverhandLobMode(hand.spell, mode?.id);
+    const wasOverhandCharging = isOverhandThrow && hand.isCharging && charge > 0.04;
+    if (isOverhandThrow) {
+      hand.isCharging = false;
+    }
 
     if (hand.chargeFx) {
       vfx.removeFx(hand.chargeFx);
       hand.chargeFx = null;
     }
 
-    const tip = this.getHandTip(side);
+    const tip = isOverhandThrow ? this.getMoltenReleaseTip(side) : this.getHandTip(side);
     const dirFx = -Math.sin(this.turn);
     const dirFy = Math.cos(this.turn);
 
-    if (hand.spell === "fireball" && mode?.id === "molten_lob") {
+    if (
+      (hand.spell === "fireball" && mode?.id === "molten_lob") ||
+      (hand.spell === "venom" && (mode?.id === "acid_flask" || mode?.id === "miasma_flask"))
+    ) {
       const target = this.computeLobTarget(
         hasMouseMoved,
         mouseWorldSx,
@@ -1387,26 +1829,106 @@ export class Wizard {
         charge,
         world,
       );
-      projectiles.spawnMoltenLob(
-        tip.wx,
-        tip.wy,
-        target.targetWx,
-        target.targetWy,
-        tip.zHeight,
-        charge,
-        vfx,
-      );
+      if (mode?.id === "miasma_flask") {
+        projectiles.spawnMiasmaFlask(
+          tip.wx,
+          tip.wy,
+          target.targetWx,
+          target.targetWy,
+          tip.zHeight,
+          charge,
+          vfx,
+          this.playerId,
+        );
+        this.onAction?.({
+          kind: "fire_miasma_flask",
+          side,
+          startWx: tip.wx,
+          startWy: tip.wy,
+          targetWx: target.targetWx,
+          targetWy: target.targetWy,
+          startZ: tip.zHeight,
+          chargeLevel: charge,
+        });
+      } else if (hand.spell === "venom") {
+        projectiles.spawnAcidFlask(
+          tip.wx,
+          tip.wy,
+          target.targetWx,
+          target.targetWy,
+          tip.zHeight,
+          charge,
+          vfx,
+          false,
+          this.playerId,
+        );
+        this.onAction?.({
+          kind: "fire_acid_flask",
+          side,
+          startWx: tip.wx,
+          startWy: tip.wy,
+          targetWx: target.targetWx,
+          targetWy: target.targetWy,
+          startZ: tip.zHeight,
+          chargeLevel: charge,
+        });
+      } else {
+        projectiles.spawnMoltenLob(
+          tip.wx,
+          tip.wy,
+          target.targetWx,
+          target.targetWy,
+          tip.zHeight,
+          charge,
+          vfx,
+          false,
+          this.playerId,
+        );
+        this.onAction?.({
+          kind: "fire_molten",
+          side,
+          startWx: tip.wx,
+          startWy: tip.wy,
+          targetWx: target.targetWx,
+          targetWy: target.targetWy,
+          startZ: tip.zHeight,
+          chargeLevel: charge,
+        });
+      }
       this.lobThrowTimer = this.lobThrowDuration;
       this.lobThrowDirFx = dirFx;
       this.lobThrowDirFy = dirFy;
+      if (isOverhandThrow) {
+        hand.moltenThrowTimer = this.moltenThrowDuration;
+        hand.moltenThrowFromCharge = wasOverhandCharging;
+      }
     } else {
-      projectiles.spawnFireball(tip.wx, tip.wy, dirFx, dirFy, tip.zHeight, charge, vfx);
+      projectiles.spawnFireball(
+        tip.wx,
+        tip.wy,
+        dirFx,
+        dirFy,
+        tip.zHeight,
+        charge,
+        vfx,
+        this.playerId,
+      );
+      this.onAction?.({
+        kind: "fire_fireball",
+        side,
+        startWx: tip.wx,
+        startWy: tip.wy,
+        dirFx,
+        dirFy,
+        zHeight: tip.zHeight,
+        chargeLevel: charge,
+      });
     }
 
     hand.cooldown = def.tapCooldown + (def.chargedCooldown - def.tapCooldown) * charge;
     hand.regenDelayTimer = def.regenDelay + charge * 0.35;
     hand.poseTimer = def.followDuration + charge * 0.1;
-    if (hand.spell === "fireball" && mode?.id === "molten_lob") {
+    if (mode?.id === "molten_lob" || mode?.id === "acid_flask" || mode?.id === "miasma_flask") {
       hand.poseTimer = Math.max(hand.poseTimer, this.lobThrowDuration);
     }
     hand.isCharging = false;
@@ -1426,7 +1948,7 @@ export class Wizard {
     world: IsoWorld,
     vfx: VfxManager,
     projectiles: ProjectileManager,
-    dummies: readonly StrawDummy[],
+    dummies: readonly DamageableTarget[],
     walls: readonly StoneWall[],
     onShake: (mag: number) => void,
   ): void {
@@ -1435,6 +1957,15 @@ export class Wizard {
     }
     if (hand.poseTimer > 0) {
       hand.poseTimer = Math.max(0, hand.poseTimer - dt);
+    }
+    if (hand.moltenThrowTimer > 0) {
+      hand.moltenThrowTimer = Math.max(0, hand.moltenThrowTimer - dt);
+    }
+    if (hand.arcanaFlickTimer > 0) {
+      hand.arcanaFlickTimer = Math.max(0, hand.arcanaFlickTimer - dt);
+    }
+    if (hand.ringSpinTimer > 0) {
+      hand.ringSpinTimer = Math.max(0, hand.ringSpinTimer - dt);
     }
 
     if (hand.spell === "none") {
@@ -1458,13 +1989,22 @@ export class Wizard {
         }
         const tip = this.getHandTip(side);
         const path = this.buildCleanCardCurve(tip, hand.curveRawPoints, world);
-        projectiles.spawnArcanaCard(path, tip.zHeight, charge, vfx);
+        projectiles.spawnArcanaCard(path, tip.zHeight, charge, vfx, this.playerId);
+        this.onAction?.({
+          kind: "fire_card",
+          side,
+          path,
+          zHeight: tip.zHeight,
+          chargeLevel: charge,
+        });
 
         hand.curveRawPoints = [];
         hand.curveLocked = false;
         hand.cooldown = def.tapCooldown + (def.chargedCooldown - def.tapCooldown) * charge;
         hand.regenDelayTimer = def.regenDelay + charge * 0.25;
         hand.poseTimer = def.followDuration + charge * 0.08;
+        hand.arcanaFlickSign = side === "left" ? 1 : -1;
+        hand.arcanaFlickTimer = this.arcanaFlickDuration;
         hand.isCharging = false;
         hand.chargeLevel = 0;
         onShake(0.55 + charge * 0.45);
@@ -1569,8 +2109,7 @@ export class Wizard {
       const ringChargedCooldown = 0.34;
       const ringExtraCost = ringMaxCost - ringMinCost;
 
-      const releaseRing = (): void => {
-        const charge = hand.chargeLevel;
+      const releaseRing = (charge: number): void => {
         if (hand.chargeFx) {
           vfx.removeFx(hand.chargeFx);
           hand.chargeFx = null;
@@ -1578,15 +2117,70 @@ export class Wizard {
         const tip = this.getHandTip(side);
         const dirFx = -Math.sin(this.turn);
         const dirFy = Math.cos(this.turn);
-        projectiles.spawnArcanaRing(side, tip.wx, tip.wy, dirFx, dirFy, tip.zHeight, charge, vfx);
+        projectiles.spawnArcanaRing(
+          side,
+          tip.wx,
+          tip.wy,
+          dirFx,
+          dirFy,
+          tip.zHeight,
+          charge,
+          vfx,
+          this.playerId,
+        );
+        this.onAction?.({
+          kind: "fire_ring",
+          side,
+          startWx: tip.wx,
+          startWy: tip.wy,
+          dirFx,
+          dirFy,
+          zHeight: tip.zHeight,
+          chargeLevel: charge,
+        });
 
         hand.cooldown = ringTapCooldown + (ringChargedCooldown - ringTapCooldown) * charge;
         hand.regenDelayTimer = 0.35 + charge * 0.25;
         hand.poseTimer = 0.16 + charge * 0.08;
+        hand.arcanaFlickSign = side === "left" ? 1 : -1;
+        hand.arcanaFlickTimer = 0.16;
         hand.isCharging = false;
         hand.chargeLevel = 0;
         onShake(0.6 + charge * 0.55);
       };
+
+      const startRingSpin = (): void => {
+        if (hand.chargeFx) {
+          vfx.removeFx(hand.chargeFx);
+          hand.chargeFx = null;
+        }
+        hand.ringSpinCharge = hand.chargeLevel;
+        hand.isCharging = false;
+        hand.chargeLevel = 0;
+        hand.ringSpinPending = true;
+        hand.ringSpinTimer = this.ringSpinDuration;
+        hand.poseTimer = Math.max(hand.poseTimer, this.ringSpinDuration + 0.16);
+        this.onAction?.({ kind: "ring_spin", side });
+      };
+
+      if (hand.ringSpinPending) {
+        hand.poseTimer = Math.max(hand.poseTimer, 0.14);
+        if (hand.ringSpinTimer > 0 && Math.random() < dt * 32) {
+          world.spawnDust(
+            this.sx + (Math.random() - 0.5) * 12,
+            this.sy - 8 - Math.random() * 10,
+            (Math.random() - 0.5) * 26,
+            -10 - Math.random() * 12,
+            Math.random() < 0.5 ? "#d88aff" : "#ffffff",
+          );
+        }
+        if (hand.ringSpinTimer <= 0) {
+          hand.ringSpinPending = false;
+          releaseRing(hand.ringSpinCharge);
+          hand.ringSpinCharge = 0;
+        }
+        return;
+      }
 
       if (hand.isCharging) {
         if (held) {
@@ -1609,10 +2203,10 @@ export class Wizard {
             vfx.setSortY(hand.chargeFx, tip.groundSy);
           }
         } else {
-          releaseRing();
+          startRingSpin();
         }
       } else {
-        const ringLocked = projectiles.hasLockedLoopRing(side);
+        const ringLocked = projectiles.hasLockedLoopRing(side, this.playerId);
         if (hand.regenDelayTimer > 0) {
           hand.regenDelayTimer = Math.max(0, hand.regenDelayTimer - dt);
         } else if (!ringLocked && hand.capacity < def.maxCapacity) {
@@ -1630,7 +2224,7 @@ export class Wizard {
           hand.capacity = Math.max(0, hand.capacity - ringMinCost);
           hand.chargeLevel = 0;
           if (!held && tapped) {
-            releaseRing();
+            startRingSpin();
           } else {
             hand.isCharging = true;
             hand.poseTimer = 0.08;
@@ -1665,11 +2259,33 @@ export class Wizard {
         const tip = this.getHandTip(side);
         const dirFx = -Math.sin(this.turn);
         const dirFy = Math.cos(this.turn);
-        projectiles.spawnRecallBlade(side, tip.wx, tip.wy, dirFx, dirFy, tip.zHeight, charge, vfx);
+        projectiles.spawnRecallBlade(
+          side,
+          tip.wx,
+          tip.wy,
+          dirFx,
+          dirFy,
+          tip.zHeight,
+          charge,
+          vfx,
+          this.playerId,
+        );
+        this.onAction?.({
+          kind: "fire_blade",
+          side,
+          startWx: tip.wx,
+          startWy: tip.wy,
+          dirFx,
+          dirFy,
+          zHeight: tip.zHeight,
+          chargeLevel: charge,
+        });
 
         hand.cooldown = bladeTapCooldown + (bladeChargedCooldown - bladeTapCooldown) * charge;
         hand.regenDelayTimer = 0.36 + charge * 0.24;
         hand.poseTimer = 0.18 + charge * 0.08;
+        hand.arcanaFlickSign = side === "left" ? -1 : 1;
+        hand.arcanaFlickTimer = this.arcanaFlickDuration;
         hand.isCharging = false;
         hand.chargeLevel = 0;
         onShake(0.65 + charge * 0.55);
@@ -1705,8 +2321,9 @@ export class Wizard {
           hand.capacity = Math.min(def.maxCapacity, hand.capacity + def.regenRate * dt);
         }
 
-        if (tapped && projectiles.hasPlantedBlades(side) && this.blinkAnimTime <= 0) {
-          projectiles.recallBlades(side, vfx);
+        if (tapped && projectiles.hasPlantedBlades(side, this.playerId) && this.blinkAnimTime <= 0) {
+          projectiles.recallBlades(side, vfx, this.playerId);
+          this.onAction?.({ kind: "recall_blades", side });
           const pos = this.getHandCrystalScreenPos(side);
           vfx.spawnCrystalSpark(
             pos.screenSx,
@@ -1724,7 +2341,7 @@ export class Wizard {
         const wantsCast = held || tapped;
         if (
           wantsCast &&
-          !projectiles.hasPlantedBlades(side) &&
+          !projectiles.hasPlantedBlades(side, this.playerId) &&
           hand.cooldown <= 0 &&
           hand.capacity >= bladeMinCost &&
           this.blinkAnimTime <= 0
@@ -1772,7 +2389,7 @@ export class Wizard {
         dirFy: number,
       ): void => {
         for (const d of dummies) {
-          if (!d.isAlive) continue;
+          if (!d.isAlive || d.ownerId === this.playerId) continue;
           const dxF = d.sx - this.sx;
           const dyF = (d.sy - this.sy) / ISO_SQUASH;
           const proj = dxF * dirFx + dyF * dirFy;
@@ -1891,6 +2508,160 @@ export class Wizard {
       return;
     }
 
+    if (hand.spell === "venom" && mode?.id === "venom_pour") {
+      const pourMinCost = 8;
+      const pourTapDuration = 0.22;
+      const pourDrainRate = 24;
+      const pourCooldown = 0.16;
+      const pourRegenDelay = 0.42;
+      const pourFollow = 0.14;
+      const pourInterval = 0.22;
+
+      const clampSpillToWorld = (rawWx: number, rawWy: number): { wx: number; wy: number } => {
+        const lim = world.half - 0.35;
+        let wx = Math.max(-lim, Math.min(lim, rawWx));
+        let wy = Math.max(-lim, Math.min(lim, rawWy));
+        for (const w of walls) {
+          const hit = w.raycast(this.wx, this.wy, wx - this.wx, wy - this.wy, 0.16);
+          if (hit && hit.t < 1) {
+            wx = Math.max(-lim, Math.min(lim, hit.hitWx + hit.nx * 0.18));
+            wy = Math.max(-lim, Math.min(lim, hit.hitWy + hit.ny * 0.18));
+          }
+        }
+        return { wx, wy };
+      };
+
+      const emitSpill = (
+        tipPos: { wx: number; wy: number; zHeight: number },
+        targetWx: number,
+        targetWy: number,
+        isFlung: boolean,
+      ): void => {
+        const clamped = clampSpillToWorld(targetWx, targetWy);
+        projectiles.spawnVenomSpill(
+          tipPos.wx,
+          tipPos.wy,
+          clamped.wx,
+          clamped.wy,
+          tipPos.zHeight,
+          isFlung,
+          vfx,
+          walls,
+          this.playerId,
+        );
+        this.onAction?.({
+          kind: "venom_spill",
+          startWx: tipPos.wx,
+          startWy: tipPos.wy,
+          targetWx: clamped.wx,
+          targetWy: clamped.wy,
+          startZ: tipPos.zHeight,
+          isFlung,
+        });
+      };
+
+      if (hand.isChanneling) {
+        hand.beamTimer = Math.max(0, hand.beamTimer - dt);
+        const keepAlive = hand.beamTimer > 0 || (held && hand.capacity > 0);
+
+        if (keepAlive) {
+          if (hand.beamTimer <= 0 && held) {
+            hand.capacity = Math.max(0, hand.capacity - pourDrainRate * dt);
+          }
+          hand.poseTimer = Math.max(hand.poseTimer, 0.08);
+          const tip = this.getHandTip(side);
+          const dirFx = -Math.sin(this.turn);
+          const dirFy = Math.cos(this.turn);
+          const tanFx = -Math.cos(this.turn);
+          const tanFy = -Math.sin(this.turn);
+          const spinBend = Math.max(-14, Math.min(14, this.turnRate * 2.2));
+          const flingX = Math.max(-16, Math.min(16, tanFx * spinBend + this.jerkFx * 0.02 + dirFx * 3.5));
+          const flingY = Math.max(-9, Math.min(9, tanFy * spinBend + this.jerkFy * 0.02 + dirFy * 3.5));
+          const sortY = tip.groundSy;
+
+          if (hand.pourFx) {
+            hand.pourFx.options.x = Math.round(tip.screenSx);
+            hand.pourFx.options.y = Math.round(tip.screenSy);
+            hand.pourFx.options.groundDy = tip.zHeight;
+            hand.pourFx.options.flingX = flingX;
+            hand.pourFx.options.flingY = flingY;
+            hand.pourFx.options.facingX =
+              Math.abs(dirFx) > 0.08 ? dirFx : side === "left" ? 1 : -1;
+            vfx.setSortY(hand.pourFx, sortY);
+          }
+
+          hand.pourTimer -= dt;
+          const moveDist = Math.hypot(tip.wx - hand.pourLastWx, tip.wy - hand.pourLastWy);
+          if (hand.pourTimer <= 0 || moveDist >= 0.46) {
+            const jx = (Math.random() - 0.5) * 0.18;
+            const jy = (Math.random() - 0.5) * 0.18;
+            emitSpill(tip, tip.wx + jx, tip.wy + jy, false);
+            hand.pourLastWx = tip.wx;
+            hand.pourLastWy = tip.wy;
+            hand.pourTimer = pourInterval;
+          }
+
+          hand.beamDamageTimer = Math.max(0, hand.beamDamageTimer - dt);
+          const speedWhip = Math.abs(this.turnRate) > 2.2 || Math.hypot(this.jerkFx, this.jerkFy) > 230;
+          if (speedWhip && hand.beamDamageTimer <= 0) {
+            hand.beamDamageTimer = 0.095;
+            const fxRaw = tanFx * (this.turnRate * 0.42) + this.jerkFx * 0.0045 + dirFx * 0.75;
+            const fyRaw = tanFy * (this.turnRate * 0.42) + this.jerkFy * 0.0045 + dirFy * 0.75;
+            const len = Math.hypot(fxRaw, fyRaw) || 1;
+            const ux = fxRaw / len;
+            const uy = fyRaw / len;
+            const flingDistPx = 22 + Math.random() * 24;
+            const off = screenToWorld(ux * flingDistPx, uy * flingDistPx * ISO_SQUASH);
+            emitSpill(tip, tip.wx + off.wx, tip.wy + off.wy, true);
+          }
+        } else {
+          if (hand.pourFx) {
+            vfx.removeFx(hand.pourFx);
+            hand.pourFx = null;
+          }
+          hand.isChanneling = false;
+          hand.pourTimer = 0;
+          hand.beamDamageTimer = 0;
+          hand.cooldown = pourCooldown;
+          hand.regenDelayTimer = pourRegenDelay;
+          hand.poseTimer = pourFollow;
+        }
+      } else {
+        if (hand.regenDelayTimer > 0) {
+          hand.regenDelayTimer = Math.max(0, hand.regenDelayTimer - dt);
+        } else if (hand.capacity < def.maxCapacity) {
+          hand.capacity = Math.min(def.maxCapacity, hand.capacity + def.regenRate * dt);
+        }
+
+        const wantsCast = held || tapped;
+        if (
+          wantsCast &&
+          hand.cooldown <= 0 &&
+          hand.capacity >= pourMinCost &&
+          this.blinkAnimTime <= 0
+        ) {
+          hand.capacity = Math.max(0, hand.capacity - pourMinCost);
+          hand.isChanneling = true;
+          hand.beamTimer = pourTapDuration;
+          hand.pourTimer = pourInterval;
+          hand.beamDamageTimer = 0;
+          hand.poseTimer = pourTapDuration + pourFollow;
+
+          const tip = this.getHandTip(side);
+          const dirFx = -Math.sin(this.turn);
+          hand.pourLastWx = tip.wx;
+          hand.pourLastWy = tip.wy;
+          const sortY = tip.groundSy;
+          hand.pourFx = vfx.spawnVenomPour(tip.screenSx, tip.screenSy, tip.zHeight, 0.82, sortY);
+          hand.pourFx.options.facingX =
+            Math.abs(dirFx) > 0.08 ? dirFx : side === "left" ? 1 : -1;
+          emitSpill(tip, tip.wx, tip.wy, false);
+          onShake(0.25);
+        }
+      }
+      return;
+    }
+
     if (hand.spell === "lightning" && mode?.id === "sky_strike") {
       const skyMinCost = 24;
       const skyMaxCost = 85;
@@ -1905,6 +2676,7 @@ export class Wizard {
           vfx.removeFx(hand.chargeFx);
           hand.chargeFx = null;
         }
+        hand.poseTimer = 0.32;
         const tip = this.getHandTip(side);
         const target = this.computeSkyStrikeTarget(
           hasMouseMoved,
@@ -1913,7 +2685,23 @@ export class Wizard {
           world,
           walls,
         );
-        projectiles.spawnSkyStrike(target.targetWx, target.targetWy, charge, vfx, walls, 0);
+        projectiles.spawnSkyStrike(
+          target.targetWx,
+          target.targetWy,
+          charge,
+          vfx,
+          walls,
+          0,
+          this.playerId,
+        );
+        this.onAction?.({
+          kind: "fire_skystrike",
+          side,
+          targetWx: target.targetWx,
+          targetWy: target.targetWy,
+          chargeLevel: charge,
+          extraDelay: 0,
+        });
 
         if (charge >= 0.72) {
           const limit = world.half - 0.55;
@@ -1930,7 +2718,16 @@ export class Wizard {
                 syW = Math.max(-limit, Math.min(limit, res.wy));
               }
             }
-            projectiles.spawnSkyStrike(sxW, syW, 0.35, vfx, walls, 0.22 * (k + 1));
+            const extraDelay = 0.22 * (k + 1);
+            projectiles.spawnSkyStrike(sxW, syW, 0.35, vfx, walls, extraDelay, this.playerId);
+            this.onAction?.({
+              kind: "fire_skystrike",
+              side,
+              targetWx: sxW,
+              targetWy: syW,
+              chargeLevel: 0.35,
+              extraDelay,
+            });
           }
         }
 
@@ -1938,11 +2735,10 @@ export class Wizard {
           tip.screenSx,
           tip.screenSy,
           this.getHandCrystalColor(side),
-          tip.groundSy + 1,
+          Math.max(tip.groundSy, this.sy + 1),
         );
         hand.cooldown = skyTapCooldown + (skyChargedCooldown - skyTapCooldown) * charge;
         hand.regenDelayTimer = 0.48 + charge * 0.32;
-        hand.poseTimer = 0.32;
         hand.isCharging = false;
         hand.chargeLevel = 0;
         onShake(0.6 + charge * 0.7);
@@ -1967,7 +2763,7 @@ export class Wizard {
             hand.chargeFx.options.x = Math.round(tip.screenSx);
             hand.chargeFx.options.y = Math.round(tip.screenSy);
             hand.chargeFx.options.charge = hand.chargeLevel;
-            vfx.setSortY(hand.chargeFx, tip.groundSy);
+            vfx.setSortY(hand.chargeFx, Math.max(tip.groundSy, this.sy + 1));
           }
         } else {
           triggerSkyCalldown();
@@ -1998,7 +2794,7 @@ export class Wizard {
               tip.screenSx,
               tip.screenSy,
               0.88,
-              tip.groundSy,
+              Math.max(tip.groundSy, this.sy + 1),
               "lightning",
             );
           }
@@ -2024,7 +2820,26 @@ export class Wizard {
         const tip = this.getHandTip(side);
         const dirFx = -Math.sin(this.turn);
         const dirFy = Math.cos(this.turn);
-        projectiles.spawnStormOrb(tip.wx, tip.wy, dirFx, dirFy, tip.zHeight, charge, vfx);
+        projectiles.spawnStormOrb(
+          tip.wx,
+          tip.wy,
+          dirFx,
+          dirFy,
+          tip.zHeight,
+          charge,
+          vfx,
+          this.playerId,
+        );
+        this.onAction?.({
+          kind: "fire_stormorb",
+          side,
+          startWx: tip.wx,
+          startWy: tip.wy,
+          dirFx,
+          dirFy,
+          zHeight: tip.zHeight,
+          chargeLevel: charge,
+        });
 
         hand.cooldown = orbTapCooldown + (orbChargedCooldown - orbTapCooldown) * charge;
         hand.regenDelayTimer = 0.45 + charge * 0.35;
@@ -2142,6 +2957,7 @@ export class Wizard {
               dt,
               world,
               walls,
+              this.playerId,
             );
             if (!grabbedPos) {
               hand.grabbedOrbId = null;
@@ -2215,7 +3031,8 @@ export class Wizard {
           }
         } else {
           if (hand.grabbedOrbId !== null) {
-            projectiles.releaseStormOrb(hand.grabbedOrbId, side, world);
+            this.onAction?.({ kind: "release_orb", side, orbId: hand.grabbedOrbId });
+            projectiles.releaseStormOrb(hand.grabbedOrbId, side, world, this.playerId);
             hand.grabbedOrbId = null;
           }
           if (hand.beamFx) {
@@ -2262,6 +3079,7 @@ export class Wizard {
 
           if (foundOrb) {
             hand.grabbedOrbId = foundOrb.id;
+            this.onAction?.({ kind: "grab_orb", side, orbId: foundOrb.id });
             const grabbedPos =
               projectiles.dragStormOrb(
                 foundOrb.id,
@@ -2276,6 +3094,7 @@ export class Wizard {
                 dt,
                 world,
                 walls,
+                this.playerId,
               ) ?? foundOrb;
             hand.beamTargetSx = grabbedPos.sx;
             hand.beamTargetSy = grabbedPos.sy;
@@ -2358,6 +3177,9 @@ export class Wizard {
           hand.chargeFx.options.x = Math.round(tip.screenSx);
           hand.chargeFx.options.y = Math.round(tip.screenSy);
           hand.chargeFx.options.charge = hand.chargeLevel;
+          if (hand.spell === "fireball" && mode?.id === "molten_lob") {
+            hand.chargeFx.options.groundDy = tip.zHeight;
+          }
           vfx.setSortY(hand.chargeFx, tip.groundSy);
         }
       } else {
@@ -2403,7 +3225,25 @@ export class Wizard {
           hand.isCharging = true;
           hand.poseTimer = 0.08;
           const tip = this.getHandTip(side);
-          hand.chargeFx = vfx.spawnHandCharge(tip.screenSx, tip.screenSy, 0.85, tip.groundSy);
+          hand.chargeFx =
+            hand.spell === "fireball" && mode?.id === "molten_lob"
+              ? vfx.spawnMoltenCharge(tip.screenSx, tip.screenSy, tip.zHeight, 0.85, tip.groundSy)
+              : hand.spell === "venom" &&
+                  (mode?.id === "acid_flask" || mode?.id === "miasma_flask")
+                ? vfx.spawnFlaskCharge(
+                    tip.screenSx,
+                    tip.screenSy,
+                    mode.id === "miasma_flask",
+                    0.85,
+                    tip.groundSy,
+                  )
+                : vfx.spawnHandCharge(
+                    tip.screenSx,
+                    tip.screenSy,
+                    0.85,
+                    tip.groundSy,
+                    hand.spell === "venom" ? "venom" : "fire",
+                  );
         }
       }
     }
@@ -2413,7 +3253,7 @@ export class Wizard {
     ix: number,
     iy: number,
     world: IsoWorld,
-    dummies: readonly StrawDummy[],
+    dummies: readonly DamageableTarget[],
     walls: readonly StoneWall[],
     vfx: VfxManager,
   ): void {
@@ -2433,7 +3273,7 @@ export class Wizard {
     let endWy = Math.max(-limit, Math.min(limit, this.wy + stepDelta.wy));
 
     for (const d of dummies) {
-      if (!d.isAlive) continue;
+      if (!d.isAlive || d.ownerId === this.playerId || d.isSolid === false) continue;
       const dx = endWx - d.wx;
       const dy = endWy - d.wy;
       const dist = Math.hypot(dx, dy);
@@ -2463,6 +3303,15 @@ export class Wizard {
     this.blinkCooldown = this.blinkMaxCooldown;
 
     vfx.spawnBlinkSpark(startPos.sx, startPos.sy, 0.65);
+    this.onAction?.({
+      kind: "blink",
+      fromWx: this.blinkStartWx,
+      fromWy: this.blinkStartWy,
+      toWx: endWx,
+      toWy: endWy,
+      dirFx,
+      dirFy,
+    });
   }
 
   render(
@@ -2505,13 +3354,15 @@ export class Wizard {
     const baseTiltX = (this.vx / this.maxSpeed) * 1.15;
     const baseTiltY = (this.vy / this.maxSpeed) * 0.65;
 
-    // Wind-up backward lean when charging Molten Lob, then sharp forward heave on throw
+    // Wind-up backward lean when charging Molten Lob / Acid Flask, then sharp forward heave on throw
+    const isLobRender = (id?: SpellModeId): boolean =>
+      id === "molten_lob" || id === "acid_flask" || id === "miasma_flask";
     const leftChargeLob =
-      this.leftHand.isCharging && this.getHandMode("left")?.id === "molten_lob"
+      this.leftHand.isCharging && isLobRender(this.getHandMode("left")?.id)
         ? this.leftHand.chargeLevel
         : -1;
     const rightChargeLob =
-      this.rightHand.isCharging && this.getHandMode("right")?.id === "molten_lob"
+      this.rightHand.isCharging && isLobRender(this.getHandMode("right")?.id)
         ? this.rightHand.chargeLevel
         : -1;
     const maxLobCharge = Math.max(leftChargeLob, rightChargeLob);
@@ -2545,15 +3396,56 @@ export class Wizard {
       bodySpacing = 1 + 0.08 * snap;
     }
 
+    if (!isZipping) {
+      for (const side of ["left", "right"] as const) {
+        const h = side === "left" ? this.leftHand : this.rightHand;
+        if (h.arcanaFlickTimer > 0) {
+          const p = 1 - h.arcanaFlickTimer / this.arcanaFlickDuration;
+          const snap =
+            p < 0.26 ? Math.sin((p / 0.26) * Math.PI * 0.5) : Math.pow(1 - (p - 0.26) / 0.74, 1.6);
+          // Slide side-step lean + subtle forward frisbee flick follow-through
+          const latFx = -aimFy * h.arcanaFlickSign;
+          const latFy = aimFx * h.arcanaFlickSign;
+          extraTiltX += (latFx * 1.45 + aimFx * 0.85) * snap;
+          extraTiltY += (latFy * 1.45 + aimFy * 0.85) * ISO_SQUASH * snap;
+          extraHopY += 0.7 * snap;
+        }
+        if (h.ringSpinTimer > 0) {
+          const p = 1 - h.ringSpinTimer / this.ringSpinDuration;
+          const hop = Math.sin(p * Math.PI);
+          extraHopY += hop * 2.2;
+          bodySpacing = Math.max(bodySpacing, 1 + 0.05 * hop);
+        }
+      }
+    }
+
     const hopY = baseHopY + extraHopY;
     const tiltX = baseTiltX + extraTiltX;
     const tiltY = baseTiltY + extraTiltY;
 
+    const leftStage = this.getMoltenArmStage("left");
+    const rightStage = this.getMoltenArmStage("right");
+    const backLeft = leftStage === "back";
+    const backRight = rightStage === "back";
+    const skyLeft = this.isSkyPose("left") || leftStage === "overhead";
+    const skyRight = this.isSkyPose("right") || rightStage === "overhead";
     const castingLeft = this.leftHand.poseTimer > 0;
     const castingRight = this.rightHand.poseTimer > 0;
     const frameIdx = this.currentFrame % frames.length;
     let activeSet: LoadedStack[];
-    if (castingLeft && castingRight) {
+    if (backLeft && backRight) {
+      activeSet = castStacks.lobBoth;
+    } else if (backLeft) {
+      activeSet = castStacks.lobLeft;
+    } else if (backRight) {
+      activeSet = castStacks.lobRight;
+    } else if (skyLeft && skyRight) {
+      activeSet = castStacks.skyBoth;
+    } else if (skyLeft) {
+      activeSet = castStacks.skyLeft;
+    } else if (skyRight) {
+      activeSet = castStacks.skyRight;
+    } else if (castingLeft && castingRight) {
       activeSet = castStacks.both;
     } else if (castingLeft) {
       activeSet = castStacks.left;
@@ -2563,13 +3455,18 @@ export class Wizard {
       activeSet = frames;
     }
     const activeStack = activeSet[frameIdx % activeSet.length];
+    const hiddenRemote =
+      this.isRemote && this.cloakAlpha <= 0.03 && this.hitFlash <= 0 && this.shockTimer <= 0;
+    if (hiddenRemote) return;
+
+    const renderTurn = isZipping ? this.turn : this.getVisualTurn();
 
     // Crisp pixel-art cast shadow of the golem's current pose onto the isometric floor
     renderer.drawProjectedShadow(ctx, activeStack, {
       x: (posSx - camX) * scale,
       y: (posSy - camY) * scale,
       scale,
-      turn: this.turn,
+      turn: renderTurn,
       squash: ISO_SQUASH,
       spacing: bodySpacing,
       hopY,
@@ -2581,7 +3478,7 @@ export class Wizard {
         x: (posSx - camX) * scale,
         y: (posSy - camY) * scale,
         scale,
-        turn: this.turn,
+        turn: renderTurn,
         squash: ISO_SQUASH,
         spacing: 1.12,
         hopY,
@@ -2596,7 +3493,7 @@ export class Wizard {
         x: (posSx - camX) * scale,
         y: (posSy - camY) * scale,
         scale,
-        turn: this.turn,
+        turn: renderTurn,
         squash: ISO_SQUASH,
         spacing: bodySpacing,
         hopY,
@@ -2611,7 +3508,7 @@ export class Wizard {
           x: (posSx - camX) * scale,
           y: (posSy - camY) * scale,
           scale,
-          turn: this.turn,
+          turn: renderTurn,
           squash: ISO_SQUASH,
           spacing: bodySpacing,
           hopY,
@@ -2623,6 +3520,24 @@ export class Wizard {
         });
       }
 
+      if (this.hitFlash > 0 || this.shockTimer > 0) {
+        const flashK = this.hitFlash > 0 ? this.hitFlash / 0.16 : 0.45;
+        renderer.draw(ctx, activeStack, {
+          x: (posSx - camX) * scale,
+          y: (posSy - camY) * scale,
+          scale,
+          turn: renderTurn,
+          squash: ISO_SQUASH,
+          spacing: bodySpacing,
+          hopY,
+          tiltX,
+          tiltY,
+          outline: false,
+          tintHex: this.shockTimer > 0 && this.hitFlash <= 0 ? "#8ef6ff" : "#ffffff",
+          alpha: Math.min(0.8, Math.max(0.22, flashK * 0.85)),
+        });
+      }
+
       if (this.blinkColorTimer > 0) {
         const k = this.blinkColorTimer / (this.blinkColorDuration - this.blinkAnimDuration);
         const flashAlpha = Math.min(0.85, Math.max(0, k * 0.85));
@@ -2630,7 +3545,7 @@ export class Wizard {
           x: (posSx - camX) * scale,
           y: (posSy - camY) * scale,
           scale,
-          turn: this.turn,
+          turn: renderTurn,
           squash: ISO_SQUASH,
           spacing: bodySpacing,
           hopY,
@@ -2649,7 +3564,7 @@ export class Wizard {
           x: (posSx - camX) * scale,
           y: (posSy - camY) * scale,
           scale,
-          turn: this.turn,
+          turn: renderTurn,
           squash: ISO_SQUASH,
           spacing: bodySpacing,
           hopY,
@@ -3171,9 +4086,12 @@ export class Wizard {
         continue;
       }
 
-      if (hand.spell !== "fireball" || modeId !== "molten_lob") continue;
+      const isMoltenPreview = hand.spell === "fireball" && modeId === "molten_lob";
+      const isAcidPreview = hand.spell === "venom" && modeId === "acid_flask";
+      const isMiasmaPreview = hand.spell === "venom" && modeId === "miasma_flask";
+      if (!isMoltenPreview && !isAcidPreview && !isMiasmaPreview) continue;
 
-      const tip = this.getHandTip(side);
+      const tip = this.getMoltenReleaseTip(side);
       const target = this.computeLobTarget(
         hasMouseMoved,
         mouseWorldSx,
@@ -3183,17 +4101,26 @@ export class Wizard {
       );
 
       const pulse = 0.78 + 0.22 * Math.sin(timeSec * 12);
-      const splashScreenRx = (0.95 + hand.chargeLevel * 0.55) * 22.6;
+      const splashScreenRx = isMiasmaPreview
+        ? (1.65 + hand.chargeLevel * 0.75) * 22.6
+        : (0.95 + hand.chargeLevel * 0.55) * 22.6;
       const rx = splashScreenRx * scale;
       const ry = rx * ISO_SQUASH;
       const tx = Math.round((target.targetSx - camX) * scale);
       const ty = Math.round((target.targetSy - camY) * scale);
 
       ctx.save();
-      ctx.strokeStyle =
-        hand.chargeLevel >= 0.45
-          ? `rgba(255, 206, 86, ${(0.82 * pulse).toFixed(3)})`
-          : `rgba(255, 118, 42, ${(0.72 * pulse).toFixed(3)})`;
+      ctx.strokeStyle = isMiasmaPreview
+        ? hand.chargeLevel >= 0.55
+          ? `rgba(176, 255, 224, ${(0.84 * pulse).toFixed(3)})`
+          : `rgba(52, 232, 162, ${(0.74 * pulse).toFixed(3)})`
+        : isAcidPreview
+          ? hand.chargeLevel >= 0.55
+            ? `rgba(182, 255, 102, ${(0.84 * pulse).toFixed(3)})`
+            : `rgba(74, 232, 72, ${(0.74 * pulse).toFixed(3)})`
+          : hand.chargeLevel >= 0.45
+            ? `rgba(255, 206, 86, ${(0.82 * pulse).toFixed(3)})`
+            : `rgba(255, 118, 42, ${(0.72 * pulse).toFixed(3)})`;
       ctx.lineWidth = Math.max(1.5, scale * 0.7);
       ctx.setLineDash([3 * scale, 2.5 * scale]);
       ctx.beginPath();
@@ -3201,14 +4128,21 @@ export class Wizard {
       ctx.stroke();
 
       ctx.setLineDash([]);
-      ctx.fillStyle = "rgba(255, 110, 36, 0.16)";
+      ctx.fillStyle = isMiasmaPreview
+        ? "rgba(42, 212, 148, 0.14)"
+        : isAcidPreview
+          ? "rgba(68, 224, 62, 0.16)"
+          : "rgba(255, 110, 36, 0.16)";
       ctx.beginPath();
       ctx.ellipse(tx, ty, rx * 0.85, ry * 0.85, 0, 0, Math.PI * 2);
       ctx.fill();
 
       // Dotted parabolic arc rising smoothly from hand tip to landing ring
       const startZ = tip.zHeight;
-      const peakZ = Math.max(startZ + 40, 66 + hand.chargeLevel * 26);
+      const peakZ =
+        isAcidPreview || isMiasmaPreview
+          ? Math.max(startZ + 38, 62 + hand.chargeLevel * 22)
+          : Math.max(startZ + 40, 66 + hand.chargeLevel * 26);
       const vzTerm = Math.sqrt(2 * (peakZ - startZ));
       const s = vzTerm + Math.sqrt(2 * peakZ);
       const steps = 9;
@@ -3220,10 +4154,1119 @@ export class Wizard {
         const curGroundSy = tip.groundSy + (target.targetSy - tip.groundSy) * u;
         const px = Math.round((curSx - camX) * scale);
         const py = Math.round((curGroundSy - z - camY) * scale);
-        ctx.fillStyle = i % 2 === 0 ? "rgba(255, 214, 108, 0.78)" : "rgba(255, 112, 38, 0.68)";
+        ctx.fillStyle = isMiasmaPreview
+          ? i % 2 === 0
+            ? "rgba(182, 255, 228, 0.82)"
+            : "rgba(46, 218, 152, 0.72)"
+          : isAcidPreview
+            ? i % 2 === 0
+              ? "rgba(212, 255, 118, 0.82)"
+              : "rgba(64, 226, 72, 0.72)"
+            : i % 2 === 0
+              ? "rgba(255, 214, 108, 0.78)"
+              : "rgba(255, 112, 38, 0.68)";
         ctx.fillRect(px - scale * 0.5, py - scale * 0.5, scale, scale);
       }
       ctx.restore();
     }
+  }
+
+  renderOverlay(ctx: CanvasRenderingContext2D, camX: number, camY: number, scale: number): void {
+    const pos = worldToScreen(this.wx, this.wy);
+    const sx = Math.round((pos.sx - camX) * scale);
+    const sy = Math.round((pos.sy - camY) * scale);
+
+    const hideHud =
+      this.isRemote && this.isCloaked && this.hitFlash <= 0 && this.shockTimer <= 0;
+
+    if (!hideHud) {
+      const barW = 24 * scale;
+      const barH = 3 * scale;
+      const bx = Math.round(sx - barW * 0.5);
+      const by = Math.round((pos.sy - 39 - camY) * scale);
+      const hpRounded = Math.round(this.hp);
+      const isBurn = this.burnTimer > 0;
+      const isShock = this.shockTimer > 0;
+
+      ctx.save();
+      ctx.fillStyle = "#0b0d16";
+      ctx.fillRect(bx - scale, by - scale, barW + scale * 2, barH + scale * 2);
+
+      ctx.fillStyle = "#1b1f30";
+      ctx.fillRect(bx, by, barW, barH);
+
+      const trailW = Math.round((this.trailingHp / this.maxHp) * barW);
+      if (trailW > 0) {
+        ctx.fillStyle = "#fff1c7";
+        ctx.fillRect(bx, by, trailW, barH);
+      }
+
+      const hpW = Math.round((this.hp / this.maxHp) * barW);
+      if (hpW > 0) {
+        ctx.fillStyle = isBurn
+          ? "#ff7b29"
+          : isShock
+            ? "#4cc9ff"
+            : this.isRemote
+              ? "#e34f44"
+              : "#3ce68a";
+        ctx.fillRect(bx, by, hpW, barH);
+      }
+
+      if (this.isRemote) {
+        ctx.font = `bold ${Math.max(10, 4 * scale)}px ui-monospace, monospace`;
+        ctx.textAlign = "center";
+        const label = isBurn
+          ? `${this.label} · ${hpRounded} BURN`
+          : isShock
+            ? `${this.label} · ${hpRounded} SHOCK`
+            : `${this.label} · ${hpRounded}/${this.maxHp}`;
+        ctx.fillStyle = "#080a12";
+        ctx.fillText(label, sx + 1, by - 3 * scale + 1);
+        ctx.fillStyle = isBurn ? "#ffb454" : isShock ? "#8ae8ff" : "#eef2ff";
+        ctx.fillText(label, sx, by - 3 * scale);
+      }
+      ctx.restore();
+    }
+
+    if (this.damageNumbers.length > 0) {
+      ctx.save();
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      for (const n of this.damageNumbers) {
+        const u = n.life / n.maxLife;
+        const alpha = Math.max(0, 1 - Math.pow(u, 2));
+        const ny = sy + (n.oy - u * 16) * scale;
+        const nx = sx + n.ox * scale;
+        const fontSize = Math.round(n.isHeavy ? 6 * scale : 4.5 * scale);
+        ctx.globalAlpha = alpha;
+        ctx.font = `bold ${fontSize}px ui-monospace, monospace`;
+        ctx.fillStyle = "#080a12";
+        ctx.fillText(String(n.value), nx + 2, ny + 2);
+        ctx.fillStyle =
+          n.kind === "lightning"
+            ? "#8ce8ff"
+            : n.kind === "arcane"
+              ? "#de9eff"
+              : n.kind === "poison"
+                ? n.isHeavy
+                  ? "#d4ff6b"
+                  : "#84ff4d"
+                : n.kind === "burn"
+                  ? "#ff9e44"
+                  : n.isHeavy
+                    ? "#ffe066"
+                    : "#ff7252";
+        ctx.fillText(String(n.value), nx, ny);
+      }
+      ctx.restore();
+    }
+  }
+
+  private serializeHand(side: HandSide, hand: HandState): NetHandState {
+    const mode = this.getHandMode(side);
+    let channelKind: ChannelKind = "none";
+    if (hand.isChanneling) {
+      channelKind = hand.flameFx ? "whip" : "hold";
+    }
+    return {
+      spell: hand.spell,
+      mode: mode?.id ?? null,
+      charge: hand.isCharging ? hand.chargeLevel : 0,
+      channelKind,
+      whipPhase: 0,
+      whipTimer: hand.beamTimer,
+      grabbingOrbId: hand.grabbedOrbId,
+    };
+  }
+
+  getNetSnapshot(
+    hasMouseMoved: boolean,
+    mouseWorldSx: number,
+    mouseWorldSy: number,
+  ): NetPlayerSnapshot {
+    const aimW = screenToWorld(mouseWorldSx, mouseWorldSy);
+    const dirFx = -Math.sin(this.turn);
+    const dirFy = Math.cos(this.turn);
+    return {
+      id: this.playerId,
+      label: this.label,
+      hatColorIndex: this.hatColorIndex,
+      sentAt: performance.now(),
+      wx: this.wx,
+      wy: this.wy,
+      vx: this.vx,
+      vy: this.vy,
+      dirFx,
+      dirFy,
+      aimWx: aimW.wx,
+      aimWy: aimW.wy,
+      hasAim: hasMouseMoved,
+      hp: Math.round(this.hp),
+      maxHp: this.maxHp,
+      isMoving: Math.hypot(this.vx, this.vy) > 10,
+      isCloaked: this.isCloaked,
+      cloakTimer: this.cloakTimer,
+      timeBackMark:
+        this.timeMarkActive || this.timeDeployTimer > 0
+          ? { wx: this.timeMarkWx, wy: this.timeMarkWy }
+          : null,
+      left: this.serializeHand("left", this.leftHand),
+      right: this.serializeHand("right", this.rightHand),
+      shiftAbility: this.shiftAbility,
+    };
+  }
+
+  setLoadoutFromNet(
+    leftSpell: SpellId,
+    leftMode: SpellModeId | null,
+    rightSpell: SpellId,
+    rightMode: SpellModeId | null,
+    shiftAbility: ShiftAbilityId,
+    vfx: VfxManager,
+  ): void {
+    const applySide = (side: HandSide, hand: HandState, spell: SpellId, modeId: SpellModeId | null) => {
+      if (hand.spell !== spell) {
+        this.setHandSpell(side, spell, vfx);
+      }
+      if (modeId) {
+        const modes = SPELLS[hand.spell].modes;
+        const idx = modes.findIndex((m) => m.id === modeId);
+        if (idx >= 0 && hand.modeIndex !== idx) {
+          hand.modeIndex = idx;
+          const pos = this.getHandCrystalScreenPos(side);
+          vfx.spawnCrystalSpark(
+            pos.screenSx,
+            pos.screenSy,
+            this.getHandCrystalColor(side),
+            pos.isInFront ? this.sy + 2 : this.sy - 1,
+          );
+        }
+      }
+    };
+    applySide("left", this.leftHand, leftSpell, leftMode);
+    applySide("right", this.rightHand, rightSpell, rightMode);
+    if (this.shiftAbility !== shiftAbility) {
+      this.setShiftAbility(shiftAbility, vfx);
+    }
+  }
+
+  applyRemoteAction(
+    action: NetWizardAction,
+    world: IsoWorld,
+    vfx: VfxManager,
+    projectiles: ProjectileManager,
+    walls: readonly StoneWall[],
+  ): void {
+    switch (action.kind) {
+      case "loadout":
+        this.setLoadoutFromNet(
+          action.leftSpell,
+          action.leftMode,
+          action.rightSpell,
+          action.rightMode,
+          action.shiftAbility,
+          vfx,
+        );
+        break;
+      case "fire_molten": {
+        const hand = action.side === "left" ? this.leftHand : this.rightHand;
+        hand.poseTimer = Math.max(hand.poseTimer, this.lobThrowDuration);
+        if (!action.subDroplet) {
+          hand.moltenThrowFromCharge = action.chargeLevel > 0.04;
+          hand.moltenThrowTimer = this.moltenThrowDuration;
+        }
+        this.lobThrowTimer = this.lobThrowDuration;
+        this.lobThrowDirFx = -Math.sin(this.turn);
+        this.lobThrowDirFy = Math.cos(this.turn);
+        projectiles.spawnMoltenLob(
+          action.startWx,
+          action.startWy,
+          action.targetWx,
+          action.targetWy,
+          action.startZ,
+          action.chargeLevel,
+          vfx,
+          Boolean(action.subDroplet),
+          this.playerId,
+        );
+        break;
+      }
+      case "fire_acid_flask": {
+        const hand = action.side === "left" ? this.leftHand : this.rightHand;
+        hand.poseTimer = Math.max(hand.poseTimer, this.lobThrowDuration);
+        if (!action.subDroplet) {
+          hand.moltenThrowFromCharge = action.chargeLevel > 0.04;
+          hand.moltenThrowTimer = this.moltenThrowDuration;
+        }
+        this.lobThrowTimer = this.lobThrowDuration;
+        this.lobThrowDirFx = -Math.sin(this.turn);
+        this.lobThrowDirFy = Math.cos(this.turn);
+        projectiles.spawnAcidFlask(
+          action.startWx,
+          action.startWy,
+          action.targetWx,
+          action.targetWy,
+          action.startZ,
+          action.chargeLevel,
+          vfx,
+          Boolean(action.subDroplet),
+          this.playerId,
+        );
+        break;
+      }
+      case "fire_miasma_flask": {
+        const hand = action.side === "left" ? this.leftHand : this.rightHand;
+        hand.poseTimer = Math.max(hand.poseTimer, this.lobThrowDuration);
+        hand.moltenThrowFromCharge = action.chargeLevel > 0.04;
+        hand.moltenThrowTimer = this.moltenThrowDuration;
+        this.lobThrowTimer = this.lobThrowDuration;
+        this.lobThrowDirFx = -Math.sin(this.turn);
+        this.lobThrowDirFy = Math.cos(this.turn);
+        projectiles.spawnMiasmaFlask(
+          action.startWx,
+          action.startWy,
+          action.targetWx,
+          action.targetWy,
+          action.startZ,
+          action.chargeLevel,
+          vfx,
+          this.playerId,
+        );
+        break;
+      }
+      case "venom_spill": {
+        projectiles.spawnVenomSpill(
+          action.startWx,
+          action.startWy,
+          action.targetWx,
+          action.targetWy,
+          action.startZ,
+          action.isFlung,
+          vfx,
+          walls,
+          this.playerId,
+        );
+        break;
+      }
+      case "fire_fireball": {
+        const hand = action.side === "left" ? this.leftHand : this.rightHand;
+        hand.poseTimer = Math.max(hand.poseTimer, 0.24);
+        projectiles.spawnFireball(
+          action.startWx,
+          action.startWy,
+          action.dirFx,
+          action.dirFy,
+          action.zHeight,
+          action.chargeLevel,
+          vfx,
+          this.playerId,
+        );
+        break;
+      }
+      case "fire_skystrike": {
+        const hand = action.side === "left" ? this.leftHand : this.rightHand;
+        hand.poseTimer = Math.max(hand.poseTimer, 0.3);
+        projectiles.spawnSkyStrike(
+          action.targetWx,
+          action.targetWy,
+          action.chargeLevel,
+          vfx,
+          walls,
+          action.extraDelay,
+          this.playerId,
+        );
+        break;
+      }
+      case "fire_stormorb": {
+        const hand = action.side === "left" ? this.leftHand : this.rightHand;
+        hand.poseTimer = Math.max(hand.poseTimer, 0.26);
+        projectiles.spawnStormOrb(
+          action.startWx,
+          action.startWy,
+          action.dirFx,
+          action.dirFy,
+          action.zHeight,
+          action.chargeLevel,
+          vfx,
+          this.playerId,
+        );
+        break;
+      }
+      case "grab_orb": {
+        const hand = action.side === "left" ? this.leftHand : this.rightHand;
+        hand.grabbedOrbId = action.orbId;
+        break;
+      }
+      case "release_orb": {
+        const hand = action.side === "left" ? this.leftHand : this.rightHand;
+        projectiles.releaseStormOrb(action.orbId, action.side, world, this.playerId);
+        hand.grabbedOrbId = null;
+        break;
+      }
+      case "fire_card": {
+        const hand = action.side === "left" ? this.leftHand : this.rightHand;
+        hand.poseTimer = Math.max(hand.poseTimer, 0.24);
+        hand.arcanaFlickSign = action.side === "left" ? 1 : -1;
+        hand.arcanaFlickTimer = this.arcanaFlickDuration;
+        projectiles.spawnArcanaCard(
+          action.path,
+          action.zHeight,
+          action.chargeLevel,
+          vfx,
+          this.playerId,
+        );
+        break;
+      }
+      case "ring_spin": {
+        const hand = action.side === "left" ? this.leftHand : this.rightHand;
+        hand.ringSpinTimer = this.ringSpinDuration;
+        hand.poseTimer = Math.max(hand.poseTimer, this.ringSpinDuration + 0.16);
+        break;
+      }
+      case "fire_ring": {
+        const hand = action.side === "left" ? this.leftHand : this.rightHand;
+        hand.poseTimer = Math.max(hand.poseTimer, 0.22);
+        hand.ringSpinTimer = 0;
+        hand.arcanaFlickSign = action.side === "left" ? 1 : -1;
+        hand.arcanaFlickTimer = 0.16;
+        projectiles.spawnArcanaRing(
+          action.side,
+          action.startWx,
+          action.startWy,
+          action.dirFx,
+          action.dirFy,
+          action.zHeight,
+          action.chargeLevel,
+          vfx,
+          this.playerId,
+        );
+        break;
+      }
+      case "fire_blade": {
+        const hand = action.side === "left" ? this.leftHand : this.rightHand;
+        hand.poseTimer = Math.max(hand.poseTimer, 0.24);
+        hand.arcanaFlickSign = action.side === "left" ? -1 : 1;
+        hand.arcanaFlickTimer = this.arcanaFlickDuration;
+        projectiles.spawnRecallBlade(
+          action.side,
+          action.startWx,
+          action.startWy,
+          action.dirFx,
+          action.dirFy,
+          action.zHeight,
+          action.chargeLevel,
+          vfx,
+          this.playerId,
+        );
+        break;
+      }
+      case "recall_blades": {
+        const hand = action.side === "left" ? this.leftHand : this.rightHand;
+        hand.poseTimer = Math.max(hand.poseTimer, 0.24);
+        projectiles.recallBlades(action.side, vfx, this.playerId);
+        break;
+      }
+      case "blink": {
+        this.blinkStartWx = action.fromWx;
+        this.blinkStartWy = action.fromWy;
+        this.blinkEndWx = action.toWx;
+        this.blinkEndWy = action.toWy;
+        this.blinkAnimTime = this.blinkAnimDuration;
+        this.blinkColorTimer = this.blinkColorDuration;
+        this.blinkTrailSpawned = 0;
+        const p = worldToScreen(action.fromWx, action.fromWy);
+        vfx.spawnBlinkSpark(p.sx, p.sy, 0.65);
+        break;
+      }
+      case "cloak": {
+        this.isCloaked = action.active;
+        const prevWx = this.wx;
+        const prevWy = this.wy;
+        this.wx = action.wx;
+        this.wy = action.wy;
+        if (!action.active) {
+          this.spawnCloakSparkles(world, vfx, 14);
+        } else {
+          this.spawnCloakSparkles(world, vfx, 12);
+        }
+        this.wx = prevWx;
+        this.wy = prevWy;
+        break;
+      }
+      case "timeback_mark": {
+        this.timeMarkWx = action.wx;
+        this.timeMarkWy = action.wy;
+        this.timeDeployTimer = this.timeDeployDuration;
+        if (this.timeMarkFx) vfx.removeFx(this.timeMarkFx);
+        const mp = worldToScreen(action.wx, action.wy);
+        this.timeMarkFx = vfx.spawnTimeMark(mp.sx, mp.sy, this.timeDeployDuration);
+        vfx.spawnTimeSpark(mp.sx, mp.sy, 0.55);
+        break;
+      }
+      case "timeback_return": {
+        this.timeRewindStartWx = action.fromWx;
+        this.timeRewindStartWy = action.fromWy;
+        this.timeMarkWx = action.toWx;
+        this.timeMarkWy = action.toWy;
+        this.timeRewindAnimTime = this.timeRewindDuration;
+        this.timeRewindTrailSpawned = 0;
+        this.timeColorTimer = 0.28;
+        this.timeMarkActive = false;
+        const fp = worldToScreen(action.fromWx, action.fromWy);
+        vfx.spawnTimeSpark(fp.sx, fp.sy, 0.85);
+        break;
+      }
+      case "summon_demons": {
+        if (this.demons.length < this.maxDemons) {
+          const usedSlots = new Set(this.demons.map((d) => d.slotIndex));
+          let slot = 0;
+          while (usedSlots.has(slot) && slot < this.maxDemons) slot++;
+          const imp = new MiniDemon(action.wx, action.wy, slot, this.playerId);
+          this.demons.push(imp);
+          vfx.spawnFireImpact(imp.sx, imp.sy, 0.55, imp.sy, 0.45, 6, walls);
+        }
+        break;
+      }
+    }
+  }
+
+  private updateRemoteHandVisuals(
+    dt: number,
+    side: HandSide,
+    hand: HandState,
+    netHand: NetHandState,
+    snap: NetPlayerSnapshot,
+    world: IsoWorld,
+    vfx: VfxManager,
+    projectiles: ProjectileManager,
+    targets: readonly DamageableTarget[],
+    walls: readonly StoneWall[],
+  ): void {
+    if (hand.poseTimer > 0) {
+      hand.poseTimer = Math.max(0, hand.poseTimer - dt);
+    }
+    if (hand.moltenThrowTimer > 0) {
+      hand.moltenThrowTimer = Math.max(0, hand.moltenThrowTimer - dt);
+    }
+    if (hand.arcanaFlickTimer > 0) {
+      hand.arcanaFlickTimer = Math.max(0, hand.arcanaFlickTimer - dt);
+    }
+    if (hand.ringSpinTimer > 0) {
+      hand.ringSpinTimer = Math.max(0, hand.ringSpinTimer - dt);
+    }
+
+    const tip = this.getHandTip(side);
+    const dirFx = -Math.sin(this.turn);
+    const dirFy = Math.cos(this.turn);
+    const aimScr = worldToScreen(snap.aimWx, snap.aimWy);
+
+    // Charge glow
+    if (netHand.charge > 0.02) {
+      hand.isCharging = true;
+      hand.chargeLevel = netHand.charge;
+      hand.poseTimer = Math.max(hand.poseTimer, 0.06);
+      const chargeTip = this.getHandTip(side);
+      const chargeSortY = this.isSkyPose(side)
+        ? Math.max(chargeTip.groundSy, this.sy + 1)
+        : chargeTip.groundSy;
+      if (!hand.chargeFx) {
+        if (netHand.spell === "fireball" && netHand.mode === "molten_lob") {
+          hand.chargeFx = vfx.spawnMoltenCharge(
+            chargeTip.screenSx,
+            chargeTip.screenSy,
+            chargeTip.zHeight,
+            0.85,
+            chargeSortY,
+          );
+        } else if (
+          netHand.spell === "venom" &&
+          (netHand.mode === "acid_flask" || netHand.mode === "miasma_flask")
+        ) {
+          hand.chargeFx = vfx.spawnFlaskCharge(
+            chargeTip.screenSx,
+            chargeTip.screenSy,
+            netHand.mode === "miasma_flask",
+            0.85,
+            chargeSortY,
+          );
+        } else {
+          const theme =
+            netHand.spell === "lightning"
+              ? "lightning"
+              : netHand.spell === "arcana"
+                ? "arcane"
+                : netHand.spell === "venom"
+                  ? "venom"
+                  : undefined;
+          hand.chargeFx = vfx.spawnHandCharge(
+            chargeTip.screenSx,
+            chargeTip.screenSy,
+            0.85,
+            chargeSortY,
+            theme,
+          );
+        }
+      }
+      hand.chargeFx.options.x = Math.round(chargeTip.screenSx);
+      hand.chargeFx.options.y = Math.round(chargeTip.screenSy);
+      hand.chargeFx.options.charge = netHand.charge;
+      if (netHand.spell === "fireball" && netHand.mode === "molten_lob") {
+        hand.chargeFx.options.groundDy = chargeTip.zHeight;
+      }
+      vfx.setSortY(hand.chargeFx, chargeSortY);
+    } else {
+      hand.isCharging = false;
+      hand.chargeLevel = 0;
+      if (hand.chargeFx) {
+        vfx.removeFx(hand.chargeFx);
+        hand.chargeFx = null;
+      }
+    }
+
+    // Flamethrower stream
+    const isFlamethrower =
+      netHand.spell === "fireball" &&
+      netHand.mode === "flamethrower" &&
+      netHand.channelKind === "whip";
+    if (isFlamethrower) {
+      hand.isChanneling = true;
+      hand.poseTimer = Math.max(hand.poseTimer, 0.08);
+      const otherHand = side === "left" ? this.rightHand : this.leftHand;
+      const otherChannel = side === "left" ? snap.right : snap.left;
+      const isDualFlame =
+        otherChannel.spell === "fireball" &&
+        otherChannel.mode === "flamethrower" &&
+        otherChannel.channelKind === "whip" &&
+        Boolean(otherHand.flameFx);
+      const reachGroundSy = this.sy + dirFy * (isDualFlame ? 81 : 54) * ISO_SQUASH;
+      const sortY =
+        tip.groundSy < this.sy && reachGroundSy < this.sy
+          ? Math.max(tip.groundSy, reachGroundSy)
+          : Math.max(tip.groundSy, reachGroundSy, this.sy + 1);
+
+      if (!hand.flameFx) {
+        hand.flameFx = vfx.spawnFlamethrower(
+          tip.screenSx,
+          tip.screenSy,
+          tip.screenSx,
+          tip.groundSy,
+          tip.zHeight,
+          dirFx,
+          dirFy,
+          sortY,
+          walls,
+        );
+      }
+      hand.flameFx.options.x = Math.round(tip.screenSx);
+      hand.flameFx.options.y = Math.round(tip.screenSy);
+      hand.flameFx.options.originSx = tip.screenSx;
+      hand.flameFx.options.originSy = tip.groundSy;
+      hand.flameFx.options.zHeight = tip.zHeight;
+      hand.flameFx.options.dirFx = dirFx;
+      hand.flameFx.options.dirFy = dirFy;
+      hand.flameFx.options.active = true;
+      hand.flameFx.options.boosted = isDualFlame;
+      hand.flameFx.options.walls = walls;
+      vfx.setSortY(hand.flameFx, sortY);
+
+      hand.beamDamageTimer -= dt;
+      if (hand.beamDamageTimer <= 0) {
+        hand.beamDamageTimer = 0.13;
+        const coneRange = isDualFlame ? 162 : 108;
+        for (const d of targets) {
+          if (!d.isAlive || d.ownerId === this.playerId) continue;
+          const dxF = d.sx - this.sx;
+          const dyF = (d.sy - this.sy) / ISO_SQUASH;
+          const proj = dxF * dirFx + dyF * dirFy;
+          const perp = Math.abs(dxF * -dirFy + dyF * dirFx);
+          if (proj <= 6 || proj > coneRange) continue;
+          const maxHalfW =
+            (isDualFlame ? 13 : 10) + (proj / coneRange) * (isDualFlame ? 34 : 26);
+          if (perp > maxHalfW) continue;
+          if (this.isOccludedByWall(tip.wx, tip.wy, d.wx, d.wy, walls, 0.05)) continue;
+          const closeness = Math.max(0, Math.min(1, 1 - (proj - 16) / (coneRange - 16)));
+          const tickDmg = Math.round((3 + closeness * 6) * (isDualFlame ? 1.45 : 1));
+          d.takeDamage(tickDmg, dirFx, dirFy, closeness >= 0.6, "fire");
+          d.applyBurn(isDualFlame ? 3.6 : 2.8, isDualFlame ? 6 : 4);
+        }
+      }
+    } else if (hand.flameFx) {
+      hand.flameFx.options.active = false;
+      hand.flameFx.stop();
+      hand.flameFx = null;
+    }
+
+    // Venom Pour bottle stream
+    const isVenomPour =
+      netHand.spell === "venom" &&
+      netHand.mode === "venom_pour" &&
+      netHand.channelKind === "hold";
+    if (isVenomPour) {
+      hand.isChanneling = true;
+      hand.poseTimer = Math.max(hand.poseTimer, 0.08);
+      const sortY = tip.groundSy;
+      if (!hand.pourFx) {
+        hand.pourFx = vfx.spawnVenomPour(tip.screenSx, tip.screenSy, tip.zHeight, 0.82, sortY);
+      }
+      hand.pourFx.options.x = Math.round(tip.screenSx);
+      hand.pourFx.options.y = Math.round(tip.screenSy);
+      hand.pourFx.options.groundDy = tip.zHeight;
+      hand.pourFx.options.flingX = dirFx * 3.5;
+      hand.pourFx.options.flingY = dirFy * 3.5;
+      hand.pourFx.options.facingX = Math.abs(dirFx) > 0.08 ? dirFx : side === "left" ? 1 : -1;
+      vfx.setSortY(hand.pourFx, sortY);
+    } else if (hand.pourFx) {
+      vfx.removeFx(hand.pourFx);
+      hand.pourFx = null;
+    }
+
+    // Lightning Beam / Orb Grab
+    const isBeam =
+      netHand.spell === "lightning" &&
+      netHand.mode === "beam" &&
+      netHand.channelKind === "hold";
+    if (isBeam) {
+      hand.isChanneling = true;
+      hand.poseTimer = Math.max(hand.poseTimer, 0.08);
+      let grabbedPos: { sx: number; sy: number; groundSy: number; zHeight: number } | null = null;
+      if (hand.grabbedOrbId !== null) {
+        grabbedPos = projectiles.dragStormOrb(
+          hand.grabbedOrbId,
+          side,
+          this.sx,
+          this.sy,
+          snap.hasAim,
+          aimScr.sx,
+          aimScr.sy,
+          dirFx,
+          dirFy,
+          dt,
+          world,
+          walls,
+          this.playerId,
+        );
+      }
+
+      if (grabbedPos) {
+        if (!hand.beamFx) {
+          hand.beamFx = vfx.spawnLightningBeam(
+            tip.screenSx,
+            tip.screenSy,
+            grabbedPos.sx - tip.screenSx,
+            grabbedPos.sy - tip.screenSy,
+            1.1,
+            Math.max(tip.groundSy, grabbedPos.groundSy + 0.5, this.sy + 1),
+          );
+        }
+        hand.beamFx.options.x = Math.round(tip.screenSx);
+        hand.beamFx.options.y = Math.round(tip.screenSy);
+        hand.beamFx.options.dx = Math.round(grabbedPos.sx - tip.screenSx);
+        hand.beamFx.options.dy = Math.round(grabbedPos.sy - tip.screenSy);
+        vfx.setSortY(
+          hand.beamFx,
+          Math.max(tip.groundSy, grabbedPos.groundSy + 0.5, this.sy + 1),
+        );
+      } else {
+        const target = this.computeBeamTarget(
+          tip,
+          snap.hasAim,
+          aimScr.sx,
+          aimScr.sy,
+          world,
+          targets,
+          walls,
+        );
+        if (!hand.beamFx) {
+          hand.beamFx = vfx.spawnLightningBeam(
+            tip.screenSx,
+            tip.screenSy,
+            target.targetSx - tip.screenSx,
+            target.targetSy - tip.screenSy,
+            1.0,
+            Math.max(tip.groundSy, target.groundSy, this.sy + 1),
+          );
+        }
+        hand.beamFx.options.x = Math.round(tip.screenSx);
+        hand.beamFx.options.y = Math.round(tip.screenSy);
+        hand.beamFx.options.dx = Math.round(target.targetSx - tip.screenSx);
+        hand.beamFx.options.dy = Math.round(target.targetSy - tip.screenSy);
+        vfx.setSortY(
+          hand.beamFx,
+          Math.max(tip.groundSy, target.groundSy, this.sy + 1),
+        );
+
+        hand.beamDamageTimer -= dt;
+        if (hand.beamDamageTimer <= 0) {
+          hand.beamDamageTimer = 0.15;
+          if (target.lockedDummy) {
+            target.lockedDummy.takeDamage(7, dirFx, dirFy, false, "lightning");
+          }
+        }
+      }
+    } else {
+      if (hand.grabbedOrbId !== null) {
+        projectiles.releaseStormOrb(hand.grabbedOrbId, side, world, this.playerId);
+        hand.grabbedOrbId = null;
+      }
+      if (hand.beamFx) {
+        vfx.removeFx(hand.beamFx);
+        hand.beamFx = null;
+      }
+    }
+
+    if (!isFlamethrower && !isBeam && !isVenomPour) {
+      hand.isChanneling = false;
+      hand.beamDamageTimer = 0;
+    }
+  }
+
+  pushRemoteSnapshot(snap: NetPlayerSnapshot, localNowMs: number): void {
+    const rawOffset = localNowMs - snap.sentAt;
+    if (this.remoteClockOffset === null || Math.abs(rawOffset - this.remoteClockOffset) > 250) {
+      this.remoteClockOffset = rawOffset;
+    } else if (rawOffset < this.remoteClockOffset) {
+      this.remoteClockOffset += (rawOffset - this.remoteClockOffset) * 0.25;
+    } else {
+      this.remoteClockOffset += (rawOffset - this.remoteClockOffset) * 0.04;
+    }
+
+    let sampleT = snap.sentAt + this.remoteClockOffset;
+    const prev = this.remoteBuffer[this.remoteBuffer.length - 1];
+    if (prev) {
+      if (Math.hypot(snap.wx - prev.wx, snap.wy - prev.wy) > 2.2) {
+        this.remoteBuffer.length = 0;
+      } else if (sampleT <= prev.t) {
+        sampleT = prev.t + 1;
+      }
+    }
+
+    const vWorld = screenToWorld(snap.vx, snap.vy * ISO_SQUASH);
+    const turn = Math.atan2(-snap.dirFx, snap.dirFy);
+    this.remoteBuffer.push({
+      t: sampleT,
+      wx: snap.wx,
+      wy: snap.wy,
+      vwx: vWorld.wx,
+      vwy: vWorld.wy,
+      vx: snap.vx,
+      vy: snap.vy,
+      turn,
+    });
+    if (this.remoteBuffer.length > 16) {
+      this.remoteBuffer.splice(0, this.remoteBuffer.length - 16);
+    }
+  }
+
+  updateRemote(
+    dt: number,
+    snap: NetPlayerSnapshot,
+    world: IsoWorld,
+    vfx: VfxManager,
+    projectiles: ProjectileManager,
+    targets: readonly DamageableTarget[],
+    walls: readonly StoneWall[],
+    smoke?: SmokeManager,
+  ): void {
+    this.label = snap.label;
+    this.updateCombatStatus(dt, world);
+
+    if (this.blinkColorTimer > 0) this.blinkColorTimer = Math.max(0, this.blinkColorTimer - dt);
+    if (this.timeColorTimer > 0) this.timeColorTimer = Math.max(0, this.timeColorTimer - dt);
+    if (this.lobThrowTimer > 0) this.lobThrowTimer = Math.max(0, this.lobThrowTimer - dt);
+
+    if (this.blinkAnimTime > 0) {
+      this.blinkAnimTime = Math.max(0, this.blinkAnimTime - dt);
+      const progress = 1 - this.blinkAnimTime / this.blinkAnimDuration;
+      const eased = 1 - Math.pow(1 - progress, 2.2);
+      this.wx = this.blinkStartWx + (this.blinkEndWx - this.blinkStartWx) * eased;
+      this.wy = this.blinkStartWy + (this.blinkEndWy - this.blinkStartWy) * eased;
+
+      const targetSpawned = Math.min(
+        this.blinkTrailCount,
+        Math.floor(progress * this.blinkTrailCount) + 1,
+      );
+      while (this.blinkTrailSpawned < targetSpawned) {
+        const idx = this.blinkTrailSpawned;
+        const frac = idx / this.blinkTrailCount;
+        const fx = this.blinkStartWx + (this.blinkEndWx - this.blinkStartWx) * frac;
+        const fy = this.blinkStartWy + (this.blinkEndWy - this.blinkStartWy) * frac;
+        const pos = worldToScreen(fx, fy);
+        this.afterimages.push({
+          sx: pos.sx,
+          sy: pos.sy,
+          turn: this.turn,
+          frameIndex: (this.currentFrame + idx) % 4,
+          tintHex: idx % 2 === 0 ? "#7ef9ff" : "#b980ff",
+          spacing: 1.08,
+          life: 0,
+          maxLife: 0.25,
+        });
+        this.blinkTrailSpawned++;
+      }
+
+      if (this.blinkAnimTime <= 0) {
+        this.wx = this.blinkEndWx;
+        this.wy = this.blinkEndWy;
+        const ep = worldToScreen(this.wx, this.wy);
+        vfx.spawnBlinkSpark(ep.sx, ep.sy, 0.8);
+        this.remoteBuffer = [
+          {
+            t: performance.now(),
+            wx: this.wx,
+            wy: this.wy,
+            vwx: 0,
+            vwy: 0,
+            vx: 0,
+            vy: 0,
+            turn: this.turn,
+          },
+        ];
+      }
+    } else if (this.timeRewindAnimTime > 0) {
+      this.timeRewindAnimTime = Math.max(0, this.timeRewindAnimTime - dt);
+      const progress = 1 - this.timeRewindAnimTime / this.timeRewindDuration;
+      const eased = 1 - Math.pow(1 - progress, 2.2);
+      this.wx = this.timeRewindStartWx + (this.timeMarkWx - this.timeRewindStartWx) * eased;
+      this.wy = this.timeRewindStartWy + (this.timeMarkWy - this.timeRewindStartWy) * eased;
+
+      const targetSpawned = Math.min(
+        this.timeRewindTrailCount,
+        Math.floor(progress * this.timeRewindTrailCount) + 1,
+      );
+      while (this.timeRewindTrailSpawned < targetSpawned) {
+        const idx = this.timeRewindTrailSpawned;
+        const frac = idx / this.timeRewindTrailCount;
+        const fx = this.timeRewindStartWx + (this.timeMarkWx - this.timeRewindStartWx) * frac;
+        const fy = this.timeRewindStartWy + (this.timeMarkWy - this.timeRewindStartWy) * frac;
+        const pos = worldToScreen(fx, fy);
+        this.afterimages.push({
+          sx: pos.sx,
+          sy: pos.sy,
+          turn: this.turn,
+          frameIndex: (this.currentFrame + idx) % 4,
+          tintHex: idx % 2 === 0 ? "#7effb2" : "#22d476",
+          spacing: 1.08,
+          life: 0,
+          maxLife: 0.3,
+        });
+        this.timeRewindTrailSpawned++;
+      }
+
+      if (this.timeRewindAnimTime <= 0) {
+        this.wx = this.timeMarkWx;
+        this.wy = this.timeMarkWy;
+        if (this.timeMarkFx) {
+          vfx.removeFx(this.timeMarkFx);
+          this.timeMarkFx = null;
+        }
+        const ep = worldToScreen(this.wx, this.wy);
+        vfx.spawnTimeSpark(ep.sx, ep.sy, 0.9);
+        this.remoteBuffer = [
+          {
+            t: performance.now(),
+            wx: this.wx,
+            wy: this.wy,
+            vwx: 0,
+            vwy: 0,
+            vx: 0,
+            vy: 0,
+            turn: this.turn,
+          },
+        ];
+      }
+    } else {
+      const nowMs = performance.now();
+      const renderTime = nowMs - this.remoteInterpDelayMs;
+      const buf = this.remoteBuffer;
+
+      if (buf.length > 0) {
+        if (renderTime <= buf[0].t) {
+          const s = buf[0];
+          this.wx = s.wx;
+          this.wy = s.wy;
+          this.vx = s.vx;
+          this.vy = s.vy;
+          const diff = wrapAngle(s.turn - this.turn);
+          this.turn = wrapAngle(this.turn + diff * Math.min(1, 20 * dt));
+        } else if (renderTime <= buf[buf.length - 1].t) {
+          let i = buf.length - 2;
+          while (i > 0 && buf[i].t > renderTime) i--;
+          const s0 = buf[i];
+          const s1 = buf[i + 1];
+          const dtSec = Math.max(1e-4, (s1.t - s0.t) / 1000);
+          const u = Math.max(0, Math.min(1, (renderTime - s0.t) / (s1.t - s0.t)));
+          const u2 = u * u;
+          const u3 = u2 * u;
+
+          const h00 = 2 * u3 - 3 * u2 + 1;
+          const h10 = u3 - 2 * u2 + u;
+          const h01 = -2 * u3 + 3 * u2;
+          const h11 = u3 - u2;
+
+          this.wx = h00 * s0.wx + h10 * dtSec * s0.vwx + h01 * s1.wx + h11 * dtSec * s1.vwx;
+          this.wy = h00 * s0.wy + h10 * dtSec * s0.vwy + h01 * s1.wy + h11 * dtSec * s1.vwy;
+          this.vx = s0.vx + (s1.vx - s0.vx) * u;
+          this.vy = s0.vy + (s1.vy - s0.vy) * u;
+
+          const targetTurn = wrapAngle(s0.turn + wrapAngle(s1.turn - s0.turn) * u);
+          const diff = wrapAngle(targetTurn - this.turn);
+          this.turn = wrapAngle(this.turn + diff * Math.min(1, 22 * dt));
+
+          if (i > 2) {
+            buf.splice(0, i - 1);
+          }
+        } else {
+          const last = buf[buf.length - 1];
+          const extrapSec = Math.min(0.14, Math.max(0, (renderTime - last.t) / 1000));
+          const damp = Math.exp(-5 * extrapSec);
+          const decayDist = (1 - damp) / 5;
+          let wx = last.wx + last.vwx * decayDist;
+          let wy = last.wy + last.vwy * decayDist;
+          const lim = world.half - this.tileMargin;
+          wx = Math.max(-lim, Math.min(lim, wx));
+          wy = Math.max(-lim, Math.min(lim, wy));
+          for (const w of walls) {
+            const res = w.resolveCircle(wx, wy, 0.42);
+            if (res.hit) {
+              wx = res.wx;
+              wy = res.wy;
+            }
+          }
+          this.wx = wx;
+          this.wy = wy;
+          this.vx = last.vx * damp;
+          this.vy = last.vy * damp;
+          const diff = wrapAngle(last.turn - this.turn);
+          this.turn = wrapAngle(this.turn + diff * Math.min(1, 20 * dt));
+        }
+      }
+    }
+
+    if (this.timeDeployTimer > 0) {
+      this.timeDeployTimer = Math.max(0, this.timeDeployTimer - dt);
+      if (this.timeDeployTimer <= 0) this.timeMarkActive = true;
+    }
+
+    this.hp = Math.max(1, snap.hp);
+    this.isCloaked = snap.isCloaked;
+    this.cloakTimer = snap.cloakTimer;
+    this.cloakAlpha += ((this.isCloaked ? 0 : 1.0) - this.cloakAlpha) * Math.min(1, 12 * dt);
+
+    this.setLoadoutFromNet(
+      snap.left.spell,
+      snap.left.mode,
+      snap.right.spell,
+      snap.right.mode,
+      snap.shiftAbility,
+      vfx,
+    );
+
+    const speed = Math.hypot(this.vx, this.vy);
+    if (speed > 10 && this.blinkAnimTime <= 0 && this.timeRewindAnimTime <= 0) {
+      this.walkPhase = (this.walkPhase + (speed / this.maxSpeed) * 11 * dt) % (Math.PI * 2);
+      this.currentFrame = Math.floor((this.walkPhase / (Math.PI * 2)) * 4) % 4;
+      this.dustTimer -= dt;
+      if (this.dustTimer <= 0 && !this.isCloaked) {
+        this.dustTimer = 0.095;
+        world.spawnDust(
+          this.sx + (Math.random() - 0.5) * 8,
+          this.sy + (Math.random() - 0.5) * 4,
+          -this.vx * 0.2 + (Math.random() - 0.5) * 12,
+          -this.vy * 0.1 - 5,
+        );
+      }
+    } else if (this.blinkAnimTime <= 0 && this.timeRewindAnimTime <= 0) {
+      this.walkPhase = 0;
+      this.currentFrame = 0;
+      this.dustTimer = 0;
+    }
+
+    this.updateRemoteHandVisuals(
+      dt,
+      "left",
+      this.leftHand,
+      snap.left,
+      snap,
+      world,
+      vfx,
+      projectiles,
+      targets,
+      walls,
+    );
+    this.updateRemoteHandVisuals(
+      dt,
+      "right",
+      this.rightHand,
+      snap.right,
+      snap,
+      world,
+      vfx,
+      projectiles,
+      targets,
+      walls,
+    );
+
+    const dualFlame =
+      this.leftHand.isChanneling &&
+      Boolean(this.leftHand.flameFx) &&
+      this.rightHand.isChanneling &&
+      Boolean(this.rightHand.flameFx);
+    if (dualFlame && smoke) {
+      this.dualFlameSmokeAcc += dt * 45;
+      const dirFx = -Math.sin(this.turn);
+      const dirFy = Math.cos(this.turn);
+      while (this.dualFlameSmokeAcc >= 1) {
+        this.dualFlameSmokeAcc -= 1;
+        const dist = 36 + Math.random() * 120;
+        const targetSx = this.sx + dirFx * dist;
+        const targetSy = this.sy + dirFy * dist * ISO_SQUASH;
+        smoke.spawnFlameSmoke(targetSx, targetSy, 5, dirFx, dirFy, walls);
+      }
+    }
+
+    for (let i = this.afterimages.length - 1; i >= 0; i--) {
+      this.afterimages[i].life += dt;
+      if (this.afterimages[i].life >= this.afterimages[i].maxLife) {
+        this.afterimages.splice(i, 1);
+      }
+    }
+
+    for (let i = this.demons.length - 1; i >= 0; i--) {
+      const imp = this.demons[i];
+      imp.update(dt, this.wx, this.wy, targets, walls, this.demons, world);
+      if (!imp.isAlive) {
+        for (let k = 0; k < 6; k++) {
+          const ang = (k / 6) * Math.PI * 2 + Math.random() * 0.4;
+          const sp = 18 + Math.random() * 28;
+          world.spawnDust(
+            imp.sx,
+            imp.sy - 7,
+            Math.cos(ang) * sp,
+            Math.sin(ang) * sp * 0.55 - 10,
+            k % 2 === 0 ? "#ff4d5a" : "#ff9e22",
+          );
+        }
+        this.demons.splice(i, 1);
+      }
+    }
+  }
+
+  destroyRemote(vfx: VfxManager): void {
+    this.cancelHandCharge(this.leftHand, vfx);
+    this.cancelHandCharge(this.rightHand, vfx);
+    if (this.leftHand.sparkFx) {
+      vfx.removeFx(this.leftHand.sparkFx);
+      this.leftHand.sparkFx = null;
+    }
+    if (this.rightHand.sparkFx) {
+      vfx.removeFx(this.rightHand.sparkFx);
+      this.rightHand.sparkFx = null;
+    }
+    if (this.timeMarkFx) {
+      vfx.removeFx(this.timeMarkFx);
+      this.timeMarkFx = null;
+    }
+    this.demons = [];
   }
 }

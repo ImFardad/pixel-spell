@@ -209,6 +209,22 @@ kbd {
   box-shadow: 0 0 8px rgba(188, 92, 255, 0.4);
 }
 
+.spell-pill.active[data-spell="venom"] {
+  background: #174d24;
+  border-color: #6aff59;
+  color: #ebffe0;
+  box-shadow: 0 0 8px rgba(106, 255, 89, 0.35);
+}
+
+.cap-fill.venom {
+  background: linear-gradient(90deg, #1b9e3e, #a8ff52);
+}
+
+.cap-fill.venom.charging {
+  background: linear-gradient(90deg, #4aff5c, #efffb8);
+  box-shadow: 0 0 8px rgba(118, 255, 92, 0.75);
+}
+
 .cap-fill.arcana {
   background: linear-gradient(90deg, #8b2be2, #f07dff);
 }
@@ -366,6 +382,27 @@ kbd {
   border-color: #b778ff;
   color: #f6e8ff;
   box-shadow: 0 0 6px rgba(176, 98, 255, 0.45);
+}
+
+.mode-badge.mode-acid_flask {
+  background: #154a22;
+  border-color: #6eff5c;
+  color: #ebffe0;
+  box-shadow: 0 0 6px rgba(110, 255, 92, 0.4);
+}
+
+.mode-badge.mode-miasma_flask {
+  background: #12483b;
+  border-color: #3ef2b0;
+  color: #e0fff5;
+  box-shadow: 0 0 6px rgba(62, 242, 176, 0.4);
+}
+
+.mode-badge.mode-toxic_bubbles {
+  background: #2b5414;
+  border-color: #aef748;
+  color: #f4ffd9;
+  box-shadow: 0 0 6px rgba(174, 247, 72, 0.42);
 }
 
 .mode-badge.empty {

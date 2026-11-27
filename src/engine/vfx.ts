@@ -11,15 +11,20 @@ import * as manaBurst from "@pixelfx/fx/arcane/mana-burst.js";
 import { VOLT } from "@pixelfx/fx/lightning/_lib.js";
 import * as arcanaCard from "../fx/arcanaCard";
 import * as arcanaRing from "../fx/arcanaRing";
+import * as acidPool from "../fx/acidPool";
+import * as acidSplash from "../fx/acidSplash";
 import * as blinkSpark from "../fx/blinkSpark";
 import * as crystalSpark from "../fx/crystalSpark";
 import * as fireImpact from "../fx/fireImpact";
 import * as flameVortex from "../fx/flameVortex";
+import * as flaskCharge from "../fx/flaskCharge";
 import * as flamethrower from "../fx/flamethrower";
 import * as groundFire from "../fx/groundFire";
 import * as handCharge from "../fx/handCharge";
 import * as isoLightning from "../fx/isoLightning";
 import * as isoRuneCircle from "../fx/isoRuneCircle";
+import * as miasmaCloud from "../fx/miasmaCloud";
+import * as moltenCharge from "../fx/moltenCharge";
 import * as moltenPool from "../fx/moltenPool";
 import * as moltenSplash from "../fx/moltenSplash";
 import * as recallBlade from "../fx/recallBlade";
@@ -28,6 +33,7 @@ import * as skyStrike from "../fx/skyStrike";
 import * as stormDetonation from "../fx/stormDetonation";
 import * as stormOrb from "../fx/stormOrb";
 import * as timeMark from "../fx/timeMark";
+import * as venomPour from "../fx/venomPour";
 import type { CrystalColor } from "./stackRenderer";
 import type { StoneWall } from "../game/wall";
 
@@ -42,7 +48,18 @@ function rgbToHex(rgb: readonly [number, number, number]): string {
 
 export type VfxBucket = "ground" | "over";
 
-export type HandChargeTheme = "fire" | "lightning" | "arcane";
+export type HandChargeTheme = "fire" | "lightning" | "arcane" | "venom";
+
+const VENOM_GREEN_RAMP = [
+  "#0c3b19",
+  "#187d2e",
+  "#34cf42",
+  "#78ff4e",
+  "#bfff8c",
+  "#e8ffc4",
+  "#ffffff",
+  "#ffffff",
+] as const;
 
 const ARCANE_PURPLE_RAMP = [
   "#2d0d4f",
@@ -321,6 +338,155 @@ export class VfxManager {
     );
   }
 
+  spawnAcidPool(
+    x: number,
+    y: number,
+    power = 1.0,
+    sortY = Infinity,
+    walls?: readonly StoneWall[],
+    duration = 4.4,
+  ): void {
+    const rx = Math.round(x);
+    const ry = Math.round(y);
+    this.spawnAttachedFx(
+      acidPool,
+      {
+        x: rx,
+        y: ry,
+        originSx: rx,
+        originSy: ry,
+        walls,
+        palette: PAL.fire,
+        power,
+        duration,
+        light: 0.85,
+      },
+      "over",
+      sortY,
+    );
+  }
+
+  spawnAcidSplash(
+    x: number,
+    y: number,
+    power = 1.0,
+    sortY = Infinity,
+    walls?: readonly StoneWall[],
+  ): void {
+    const rx = Math.round(x);
+    const ry = Math.round(y);
+    this.spawnAttachedFx(
+      acidSplash,
+      {
+        x: rx,
+        y: ry,
+        originSx: rx,
+        originSy: ry,
+        walls,
+        palette: PAL.fire,
+        power,
+        light: 0.82,
+      },
+      "over",
+      sortY,
+    );
+  }
+
+  spawnMiasmaCloud(
+    x: number,
+    y: number,
+    radiusPx = 42,
+    duration = 5.8,
+    sortY = Infinity,
+    walls?: readonly StoneWall[],
+  ): void {
+    const rx = Math.round(x);
+    const ry = Math.round(y);
+    this.spawnAttachedFx(
+      miasmaCloud,
+      {
+        x: rx,
+        y: ry,
+        originSx: rx,
+        originSy: ry,
+        radiusPx,
+        duration,
+        walls,
+        palette: PAL.fire,
+        light: 0.82,
+      },
+      "over",
+      sortY,
+    );
+  }
+
+  spawnVenomPour(
+    x: number,
+    y: number,
+    groundDy = 18,
+    light = 0.82,
+    sortY = Infinity,
+  ): PixelFxInstance {
+    return this.spawnAttachedFx(
+      venomPour,
+      {
+        x: Math.round(x),
+        y: Math.round(y),
+        palette: VENOM_GREEN_RAMP,
+        groundDy,
+        flingX: 0,
+        flingY: 0,
+        light,
+      },
+      "over",
+      sortY,
+    );
+  }
+
+  spawnMoltenCharge(
+    x: number,
+    y: number,
+    groundDy = 18,
+    light = 0.85,
+    sortY = Infinity,
+  ): PixelFxInstance {
+    return this.spawnAttachedFx(
+      moltenCharge,
+      {
+        x: Math.round(x),
+        y: Math.round(y),
+        palette: PAL.fire,
+        charge: 0,
+        groundDy,
+        light,
+      },
+      "over",
+      sortY,
+    );
+  }
+
+  spawnFlaskCharge(
+    x: number,
+    y: number,
+    isMiasma = false,
+    light = 0.85,
+    sortY = Infinity,
+  ): PixelFxInstance {
+    return this.spawnAttachedFx(
+      flaskCharge,
+      {
+        x: Math.round(x),
+        y: Math.round(y),
+        palette: VENOM_GREEN_RAMP,
+        charge: 0,
+        isMiasma,
+        light,
+      },
+      "over",
+      sortY,
+    );
+  }
+
   spawnHandCharge(
     x: number,
     y: number,
@@ -333,7 +499,9 @@ export class VfxManager {
         ? VOLT
         : theme === "arcane"
           ? ARCANE_PURPLE_RAMP
-          : PAL.fire;
+          : theme === "venom"
+            ? VENOM_GREEN_RAMP
+            : PAL.fire;
     return this.spawnAttachedFx(
       handCharge,
       {

@@ -1,7 +1,28 @@
 import type { LoadedStack, StackRenderer } from "../engine/stackRenderer";
 import { ISO_SQUASH, worldToScreen, type IsoWorld } from "./world";
 
-export type DamageKind = "fire" | "burn" | "lightning" | "arcane";
+export type DamageKind = "fire" | "burn" | "lightning" | "arcane" | "poison";
+
+export interface DamageableTarget {
+  readonly ownerId?: string;
+  readonly isCloakedTarget?: boolean;
+  readonly isSolid?: boolean;
+  readonly wx: number;
+  readonly wy: number;
+  readonly sx: number;
+  readonly sy: number;
+  readonly radius: number;
+  readonly isAlive: boolean;
+  takeDamage(
+    amount: number,
+    hitDirFx: number,
+    hitDirFy: number,
+    isHeavy: boolean,
+    kind?: DamageKind,
+  ): void;
+  applyBurn(duration: number, tickDamage: number): void;
+  applySlow?(duration: number, factor: number): void;
+}
 
 interface FloatingNumber {
   sx: number;
@@ -18,7 +39,7 @@ interface FloatingNumber {
  * Targetable Fake-3D Straw Training Dummy with spring recoil, Burn DoT,
  * Lightning shock, hit flash, pixel-art HP bar, floating damage numbers, and auto-reset.
  */
-export class StrawDummy {
+export class StrawDummy implements DamageableTarget {
   readonly wx: number;
   readonly wy: number;
   readonly radius = 0.65;
@@ -79,10 +100,17 @@ export class StrawDummy {
     const isBurn = kind === "burn";
     const isLightning = kind === "lightning";
     const isArcane = kind === "arcane";
+    const isPoison = kind === "poison";
 
     this.hp = Math.max(0, this.hp - amount);
-    this.hitFlashTimer = isBurn ? 0.045 : isLightning ? 0.08 : isArcane ? 0.085 : 0.095;
-    this.hitFlashColor = isLightning ? "#9ceeff" : isArcane ? "#c77dff" : "#ffffff";
+    this.hitFlashTimer = isBurn ? 0.045 : isLightning ? 0.08 : isArcane ? 0.085 : isPoison ? 0.085 : 0.095;
+    this.hitFlashColor = isLightning
+      ? "#9ceeff"
+      : isArcane
+        ? "#c77dff"
+        : isPoison
+          ? "#9cff70"
+          : "#ffffff";
 
     if (isLightning) {
       this.shockTimer = 0.24;
@@ -107,13 +135,17 @@ export class StrawDummy {
         ? "#ff8b3d"
         : isLightning
           ? "#9af2ff"
-          : isArcane
+          : isPoison
             ? isHeavy
-              ? "#f8d4ff"
-              : "#e09eff"
-            : isHeavy
-              ? "#ffe169"
-              : "#ffffff",
+              ? "#d4ff6b"
+              : "#84ff4d"
+            : isArcane
+              ? isHeavy
+                ? "#f8d4ff"
+                : "#e09eff"
+              : isHeavy
+                ? "#ffe169"
+                : "#ffffff",
       heavy: isHeavy,
       life: 0,
       maxLife: isHeavy ? 0.95 : 0.72,

@@ -25,6 +25,10 @@ def build_golem_frame(
     swing: float,
     cast_right: bool = False,
     cast_left: bool = False,
+    sky_right: bool = False,
+    sky_left: bool = False,
+    lob_right: bool = False,
+    lob_left: bool = False,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Sculpt one frame of the Stone Golem Wizard at arm/leg swing in [-1, 1].
 
@@ -125,10 +129,54 @@ def build_golem_frame(
         sh_y = CY - 0.2
         sh_z = 16.5
 
+        is_sky = (side < 0 and sky_right) or (side > 0 and sky_left)
+        is_lob = (side < 0 and lob_right) or (side > 0 and lob_left)
         is_casting = (side < 0 and cast_right) or (side > 0 and cast_left)
-        other_casting = (side < 0 and cast_left and not cast_right) or (side > 0 and cast_right and not cast_left)
+        other_casting = (
+            side < 0 and (cast_left or sky_left or lob_left) and not (cast_right or sky_right or lob_right)
+        ) or (
+            side > 0 and (cast_right or sky_right or lob_right) and not (cast_left or sky_left or lob_left)
+        )
 
-        if is_casting:
+        if is_sky:
+            # Arm raised straight up toward the sky for Sky Strike lightning calldown
+            elbow_x = CX + side * 10.0
+            elbow_y = CY + 0.8
+            elbow_z = 22.0
+
+            fist_x = CX + side * 9.0
+            fist_y = CY + 1.4
+            fist_z = 29.6
+
+            add_capsule(occ_dark_stone, (sh_x, sh_y, sh_z), (elbow_x, elbow_y, elbow_z), 2.1, 2.0)
+            add_capsule(occ_stone, (elbow_x, elbow_y, elbow_z), (fist_x, fist_y, fist_z), 2.1, 2.4)
+            add_ellipsoid(occ_stone, fist_x, fist_y, fist_z, 2.4, 2.4, 2.3)
+            add_ellipsoid(occ_dark_stone, fist_x, fist_y, fist_z - 0.8, 2.0, 2.0, 1.3)
+            # Glowing knuckles facing upward on top of the sky-raised fist
+            hand_outer = occ_crystal_right if side < 0 else occ_crystal_left
+            hand_core = occ_crystal_right_core if side < 0 else occ_crystal_left_core
+            add_ellipsoid(hand_outer, fist_x, fist_y, fist_z + 1.7, 1.6, 1.6, 1.4)
+            add_ellipsoid(hand_core, fist_x, fist_y, fist_z + 2.1, 1.0, 1.0, 0.9)
+        elif is_lob:
+            # Arm cocked back behind the shoulder for overhand molten lob windup
+            elbow_x = CX + side * 10.0
+            elbow_y = CY - 4.4
+            elbow_z = 18.4
+
+            fist_x = CX + side * 9.2
+            fist_y = CY - 8.2
+            fist_z = 23.0
+
+            add_capsule(occ_dark_stone, (sh_x, sh_y, sh_z), (elbow_x, elbow_y, elbow_z), 2.1, 2.0)
+            add_capsule(occ_stone, (elbow_x, elbow_y, elbow_z), (fist_x, fist_y, fist_z), 2.1, 2.4)
+            add_ellipsoid(occ_stone, fist_x, fist_y, fist_z, 2.4, 2.4, 2.3)
+            add_ellipsoid(occ_dark_stone, fist_x, fist_y, fist_z - 0.9, 2.0, 2.0, 1.3)
+            # Glowing crystal knuckles on the back/top of the cocked fist
+            hand_outer = occ_crystal_right if side < 0 else occ_crystal_left
+            hand_core = occ_crystal_right_core if side < 0 else occ_crystal_left_core
+            add_ellipsoid(hand_outer, fist_x, fist_y - 1.3, fist_z + 1.1, 1.6, 1.5, 1.5)
+            add_ellipsoid(hand_core, fist_x, fist_y - 1.7, fist_z + 1.4, 1.0, 0.9, 1.0)
+        elif is_casting:
             # Arm raised forward & upward for spell cast
             elbow_x = CX + side * 8.8
             elbow_y = CY + 4.0
@@ -314,23 +362,49 @@ def build_preview(frames: list[tuple[str, np.ndarray]], out_path: Path) -> None:
 def main() -> None:
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     poses = [
-        ("f0", 0.0, False, False),
-        ("f1", 1.0, False, False),
-        ("f2", 0.0, False, False),
-        ("f3", -1.0, False, False),
-        ("cast_right_f0", 0.0, True, False),
-        ("cast_right_f1", 1.0, True, False),
-        ("cast_right_f3", -1.0, True, False),
-        ("cast_left_f0", 0.0, False, True),
-        ("cast_left_f1", 1.0, False, True),
-        ("cast_left_f3", -1.0, False, True),
-        ("cast_both_f0", 0.0, True, True),
-        ("cast_both_f1", 1.0, True, True),
-        ("cast_both_f3", -1.0, True, True),
+        ("f0", 0.0, False, False, False, False, False, False),
+        ("f1", 1.0, False, False, False, False, False, False),
+        ("f2", 0.0, False, False, False, False, False, False),
+        ("f3", -1.0, False, False, False, False, False, False),
+        ("cast_right_f0", 0.0, True, False, False, False, False, False),
+        ("cast_right_f1", 1.0, True, False, False, False, False, False),
+        ("cast_right_f3", -1.0, True, False, False, False, False, False),
+        ("cast_left_f0", 0.0, False, True, False, False, False, False),
+        ("cast_left_f1", 1.0, False, True, False, False, False, False),
+        ("cast_left_f3", -1.0, False, True, False, False, False, False),
+        ("cast_both_f0", 0.0, True, True, False, False, False, False),
+        ("cast_both_f1", 1.0, True, True, False, False, False, False),
+        ("cast_both_f3", -1.0, True, True, False, False, False, False),
+        ("sky_right_f0", 0.0, False, False, True, False, False, False),
+        ("sky_right_f1", 1.0, False, False, True, False, False, False),
+        ("sky_right_f3", -1.0, False, False, True, False, False, False),
+        ("sky_left_f0", 0.0, False, False, False, True, False, False),
+        ("sky_left_f1", 1.0, False, False, False, True, False, False),
+        ("sky_left_f3", -1.0, False, False, False, True, False, False),
+        ("sky_both_f0", 0.0, False, False, True, True, False, False),
+        ("sky_both_f1", 1.0, False, False, True, True, False, False),
+        ("sky_both_f3", -1.0, False, False, True, True, False, False),
+        ("lob_right_f0", 0.0, False, False, False, False, True, False),
+        ("lob_right_f1", 1.0, False, False, False, False, True, False),
+        ("lob_right_f3", -1.0, False, False, False, False, True, False),
+        ("lob_left_f0", 0.0, False, False, False, False, False, True),
+        ("lob_left_f1", 1.0, False, False, False, False, False, True),
+        ("lob_left_f3", -1.0, False, False, False, False, False, True),
+        ("lob_both_f0", 0.0, False, False, False, False, True, True),
+        ("lob_both_f1", 1.0, False, False, False, False, True, True),
+        ("lob_both_f3", -1.0, False, False, False, False, True, True),
     ]
     built: list[tuple[str, np.ndarray]] = []
-    for name, swing, cast_right, cast_left in poses:
-        vol, emis = build_golem_frame(swing, cast_right=cast_right, cast_left=cast_left)
+    for name, swing, cast_right, cast_left, sky_right, sky_left, lob_right, lob_left in poses:
+        vol, emis = build_golem_frame(
+            swing,
+            cast_right=cast_right,
+            cast_left=cast_left,
+            sky_right=sky_right,
+            sky_left=sky_left,
+            lob_right=lob_right,
+            lob_left=lob_left,
+        )
         runs = thin_runs(vol)
         if runs:
             print(f"warning [{name}]: thin_runs at slices {runs}")

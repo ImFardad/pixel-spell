@@ -1,18 +1,34 @@
-import type { StrawDummy } from "./dummy";
+import type { DamageKind, DamageableTarget } from "./dummy";
 import type { StoneWall } from "./wall";
 import { ISO_SQUASH, screenToWorld, worldToScreen, type IsoWorld } from "./world";
 
+interface DemonFloatingNumber {
+  sx: number;
+  sy: number;
+  vy: number;
+  text: string;
+  color: string;
+  life: number;
+  maxLife: number;
+  heavy: boolean;
+}
+
 /**
  * Compact crimson pixel-art imp summoned by the Demon Summon chest ability.
- * Follows within a leash radius of the wizard and rushes/slashes enemies within aggro range.
+ * Follows within a leash radius of the wizard, rushes/slashes enemies, and can be killed.
  */
-export class MiniDemon {
+export class MiniDemon implements DamageableTarget {
   wx: number;
   wy: number;
   vx = 0;
   vy = 0;
+  readonly ownerId: string;
   readonly slotIndex: number;
   readonly radius = 0.24;
+  readonly isSolid = false;
+  readonly maxHp = 55;
+  hp = 55;
+  private trailingHp = 55;
   readonly maxLife = 25;
   life = 0;
   spawnAge = 0;
@@ -23,11 +39,21 @@ export class MiniDemon {
   lungeX = 0;
   lungeY = 0;
   private sparkAcc = 0;
+  private hitFlashTimer = 0;
+  private hitFlashColor = "#ffffff";
+  private burnTimer = 0;
+  private burnTickTimer = 0;
+  private burnTickDamage = 0;
+  private shockTimer = 0;
+  private slowTimer = 0;
+  private slowFactor = 1;
+  private numbers: DemonFloatingNumber[] = [];
 
-  constructor(wx: number, wy: number, slotIndex: number) {
+  constructor(wx: number, wy: number, slotIndex: number, ownerId = "local") {
     this.wx = wx;
     this.wy = wy;
     this.slotIndex = slotIndex;
+    this.ownerId = ownerId;
   }
 
   get sx(): number {
@@ -39,7 +65,75 @@ export class MiniDemon {
   }
 
   get isAlive(): boolean {
-    return this.life < this.maxLife;
+    return this.hp > 0 && this.life < this.maxLife;
+  }
+
+  takeDamage(
+    amount: number,
+    hitDirFx: number,
+    hitDirFy: number,
+    isHeavy: boolean,
+    kind: DamageKind = "fire",
+  ): void {
+    if (this.hp <= 0) return;
+    const dmg = Math.max(1, Math.round(amount));
+    this.hp = Math.max(0, this.hp - dmg);
+    this.hitFlashTimer = isHeavy ? 0.16 : 0.11;
+    this.hitFlashColor =
+      kind === "lightning"
+        ? "#8ae8ff"
+        : kind === "arcane"
+          ? "#ebb3ff"
+          : kind === "poison"
+            ? "#9cff70"
+            : isHeavy
+              ? "#fff3b0"
+              : "#ffffff";
+    if (kind === "lightning") {
+      this.shockTimer = Math.max(this.shockTimer, isHeavy ? 0.3 : 0.18);
+    }
+
+    const kb = isHeavy ? 140 : 75;
+    this.vx += hitDirFx * kb;
+    this.vy += hitDirFy * kb;
+
+    const pos = worldToScreen(this.wx, this.wy);
+    this.numbers.push({
+      sx: pos.sx + (Math.random() - 0.5) * 6,
+      sy: pos.sy - 15,
+      vy: isHeavy ? -34 : -24,
+      text: `${dmg}`,
+      color:
+        kind === "burn"
+          ? "#ff9e44"
+          : kind === "lightning"
+            ? "#8ce8ff"
+            : kind === "arcane"
+              ? "#de9eff"
+              : kind === "poison"
+                ? isHeavy
+                  ? "#d4ff6b"
+                  : "#84ff4d"
+                : isHeavy
+                  ? "#ffe066"
+                  : "#ff7252",
+      life: 0,
+      maxLife: isHeavy ? 0.85 : 0.65,
+      heavy: isHeavy,
+    });
+  }
+
+  applyBurn(duration: number, tickDamage: number): void {
+    if (this.hp <= 0) return;
+    this.burnTimer = Math.max(this.burnTimer, duration);
+    this.burnTickDamage = Math.max(this.burnTickDamage, tickDamage);
+    this.burnTickTimer = Math.min(this.burnTickTimer, 0.35);
+  }
+
+  applySlow(duration: number, factor: number): void {
+    if (this.hp <= 0) return;
+    this.slowTimer = Math.max(this.slowTimer, duration);
+    this.slowFactor = Math.min(this.slowFactor, factor);
   }
 
   private static hasLineOfSight(
@@ -62,7 +156,7 @@ export class MiniDemon {
     dt: number,
     wizardWx: number,
     wizardWy: number,
-    dummies: readonly StrawDummy[],
+    targets: readonly DamageableTarget[],
     walls: readonly StoneWall[],
     siblings: readonly MiniDemon[],
     world: IsoWorld,
@@ -71,10 +165,54 @@ export class MiniDemon {
     this.spawnAge += dt;
     if (this.attackCooldown > 0) this.attackCooldown = Math.max(0, this.attackCooldown - dt);
     if (this.attackAnimTimer > 0) this.attackAnimTimer = Math.max(0, this.attackAnimTimer - dt);
+    if (this.hitFlashTimer > 0) this.hitFlashTimer = Math.max(0, this.hitFlashTimer - dt);
+    if (this.shockTimer > 0) this.shockTimer = Math.max(0, this.shockTimer - dt);
+    if (this.slowTimer > 0) {
+      this.slowTimer = Math.max(0, this.slowTimer - dt);
+      if (this.slowTimer <= 0) this.slowFactor = 1;
+    }
+    if (this.trailingHp > this.hp) {
+      this.trailingHp = Math.max(this.hp, this.trailingHp - 42 * dt);
+    } else {
+      this.trailingHp = this.hp;
+    }
+
+    const impScreen = worldToScreen(this.wx, this.wy);
+    if (this.burnTimer > 0 && this.hp > 0) {
+      this.burnTimer = Math.max(0, this.burnTimer - dt);
+      this.burnTickTimer -= dt;
+      if (Math.random() < dt * 14) {
+        world.spawnDust(
+          impScreen.sx + (Math.random() - 0.5) * 6,
+          impScreen.sy - 5 - Math.random() * 6,
+          (Math.random() - 0.5) * 12,
+          -14 - Math.random() * 14,
+          Math.random() < 0.45 ? "#ffcf52" : "#ff6820",
+        );
+      }
+      if (this.burnTickTimer <= 0) {
+        this.burnTickTimer = 0.55;
+        if (this.burnTickDamage > 0) {
+          this.takeDamage(this.burnTickDamage, 0, 0, false, "burn");
+        }
+      }
+    } else {
+      this.burnTickDamage = 0;
+    }
+
+    for (let i = this.numbers.length - 1; i >= 0; i--) {
+      const n = this.numbers[i];
+      n.life += dt;
+      if (n.life >= n.maxLife) {
+        this.numbers.splice(i, 1);
+        continue;
+      }
+      n.sy += n.vy * dt;
+      n.vy *= Math.exp(-3.2 * dt);
+    }
 
     // Ambient rising crimson summon sparks around the imp
     this.sparkAcc += dt * 9;
-    const impScreen = worldToScreen(this.wx, this.wy);
     while (this.sparkAcc >= 1) {
       this.sparkAcc -= 1;
       const a = Math.random() * Math.PI * 2;
@@ -89,10 +227,10 @@ export class MiniDemon {
     }
 
     // 1) Aggro check: nearest visible enemy within imp sight range & wizard leash radius
-    let target: StrawDummy | null = null;
+    let target: DamageableTarget | null = null;
     let bestDist = Infinity;
-    for (const d of dummies) {
-      if (!d.isAlive) continue;
+    for (const d of targets) {
+      if (!d.isAlive || d.ownerId === this.ownerId || d.isCloakedTarget) continue;
       const distImp = Math.hypot(d.wx - this.wx, d.wy - this.wy);
       const distWiz = Math.hypot(d.wx - wizardWx, d.wy - wizardWy);
       if (distImp > 4.8 || distWiz > 5.8) continue;
@@ -163,9 +301,19 @@ export class MiniDemon {
     }
 
     // Smooth steering + gentle separation from sibling imps
+    const slowMult = this.slowTimer > 0 ? this.slowFactor : 1;
+    if (this.slowTimer > 0 && Math.random() < dt * 10) {
+      world.spawnDust(
+        myPos.sx + (Math.random() - 0.5) * 6,
+        myPos.sy - 2,
+        (Math.random() - 0.5) * 10,
+        -6 - Math.random() * 8,
+        Math.random() < 0.5 ? "#8eff52" : "#34cf42",
+      );
+    }
     const steer = 1 - Math.exp(-10 * dt);
-    this.vx += (desiredVx - this.vx) * steer;
-    this.vy += (desiredVy - this.vy) * steer;
+    this.vx += (desiredVx * slowMult - this.vx) * steer;
+    this.vy += (desiredVy * slowMult - this.vy) * steer;
 
     const delta = screenToWorld(this.vx * dt, this.vy * dt * ISO_SQUASH);
     this.wx += delta.wx;
@@ -334,6 +482,12 @@ export class MiniDemon {
     px(1, -12, 2, 3, "#26070d");
     px(-3, -11, 1, 2, "#f0d4b2");
     px(2, -11, 1, 2, "#f0d4b2");
+
+    if (this.hitFlashTimer > 0) {
+      ctx.globalAlpha = fadeOut * 0.72;
+      px(-3, -9, 6, 7, this.hitFlashColor);
+      px(-4, -8, 8, 4, this.hitFlashColor);
+    }
     ctx.restore();
 
     // Bright glowing yellow eyes & layered claw slash sparkles rendered at full crispness
@@ -386,6 +540,63 @@ export class MiniDemon {
       }
     }
 
+    ctx.restore();
+  }
+
+  renderOverlay(
+    ctx: CanvasRenderingContext2D,
+    camX: number,
+    camY: number,
+    scale: number,
+  ): void {
+    const pos = worldToScreen(this.wx, this.wy);
+    const fadeOut = this.life > this.maxLife - 0.5 ? Math.max(0, (this.maxLife - this.life) / 0.5) : 1;
+    if (fadeOut <= 0.02) return;
+
+    const sx = Math.round((pos.sx - camX) * scale);
+    const barW = 14 * scale;
+    const barH = 2 * scale;
+    const bx = Math.round(sx - barW * 0.5);
+    const by = Math.round((pos.sy - 16 - camY) * scale);
+
+    ctx.save();
+    ctx.globalAlpha = fadeOut;
+    ctx.fillStyle = "#0b0d16";
+    ctx.fillRect(bx - scale, by - scale, barW + scale * 2, barH + scale * 2);
+
+    ctx.fillStyle = "#1b1f30";
+    ctx.fillRect(bx, by, barW, barH);
+
+    const trailW = Math.round((this.trailingHp / this.maxHp) * barW);
+    if (trailW > 0) {
+      ctx.fillStyle = "#fff1c7";
+      ctx.fillRect(bx, by, trailW, barH);
+    }
+
+    const hpW = Math.round((this.hp / this.maxHp) * barW);
+    if (hpW > 0) {
+      ctx.fillStyle =
+        this.burnTimer > 0
+          ? "#ff7b29"
+          : this.shockTimer > 0
+            ? "#4cc9ff"
+            : "#e34f44";
+      ctx.fillRect(bx, by, hpW, barH);
+    }
+
+    for (const n of this.numbers) {
+      const alpha = Math.max(0, 1 - Math.pow(n.life / n.maxLife, 2));
+      const nx = Math.round((n.sx - camX) * scale);
+      const ny = Math.round((n.sy - camY) * scale);
+      const pxSize = n.heavy ? 5.5 * scale : 4 * scale;
+      ctx.globalAlpha = alpha * fadeOut;
+      ctx.font = `bold ${Math.round(pxSize)}px ui-monospace, monospace`;
+      ctx.textAlign = "center";
+      ctx.fillStyle = "#080a12";
+      ctx.fillText(n.text, nx + 2, ny + 2);
+      ctx.fillStyle = n.color;
+      ctx.fillText(n.text, nx, ny);
+    }
     ctx.restore();
   }
 }

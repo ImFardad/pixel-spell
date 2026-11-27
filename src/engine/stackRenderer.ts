@@ -3,6 +3,17 @@ export interface CrystalColor {
   core: readonly [number, number, number];
 }
 
+export const HAT_COLORS: ReadonlyArray<readonly [number, number, number]> = [
+  [52, 78, 196],   // Royal Blue
+  [194, 44, 58],   // Crimson Red
+  [38, 162, 92],   // Emerald Green
+  [146, 58, 206],  // Mystic Purple
+  [224, 122, 34],  // Amber Orange
+  [34, 168, 188],  // Arcane Teal
+  [214, 68, 148],  // Magenta Rose
+  [186, 200, 222], // Frost Silver
+];
+
 export interface CrystalAnchor {
   lx: number;
   ly: number;
@@ -16,13 +27,26 @@ export interface CrystalAnchors {
 }
 
 export interface LoadedStack {
-  image: HTMLImageElement;
+  image: HTMLImageElement | HTMLCanvasElement;
+  baseImage?: HTMLImageElement;
   emissive?: HTMLImageElement | HTMLCanvasElement;
   emissiveMask?: HTMLImageElement;
   crystalAnchors?: CrystalAnchors;
   sliceCount: number;
   sliceW: number;
   sliceH: number;
+}
+
+/**
+ * Creates a per-player shallow clone of a LoadedStack so hat and crystal recoloring
+ * create isolated offscreen canvases for each player instance.
+ */
+export function cloneLoadedStack(stack: LoadedStack): LoadedStack {
+  return {
+    ...stack,
+    image: stack.baseImage ?? stack.image,
+    emissive: stack.emissiveMask ?? stack.emissive,
+  };
 }
 
 export interface StackDrawOptions {
@@ -83,12 +107,66 @@ export async function loadStack(
 
   return {
     image,
+    baseImage: image,
     emissive: emissiveMask,
     emissiveMask,
     sliceCount,
     sliceW: image.width / sliceCount,
     sliceH: image.height,
   };
+}
+
+/**
+ * Recolors only the blue wizard hat cloth slices (`z >= 24`) to `hatRgb` while preserving
+ * the golden hat band (`z = 26..27`), per-pixel shading, and stone body slices (`z < 24`).
+ */
+export function recolorStackHat(
+  stack: LoadedStack,
+  hatRgb: readonly [number, number, number],
+): void {
+  const src = stack.baseImage ?? stack.image;
+  const w = src.width;
+  const h = src.height;
+  const canvas =
+    stack.image instanceof HTMLCanvasElement
+      ? stack.image
+      : document.createElement("canvas");
+  if (canvas.width !== w || canvas.height !== h) {
+    canvas.width = w;
+    canvas.height = h;
+  }
+
+  const ctx = canvas.getContext("2d", { willReadFrequently: true });
+  if (!ctx) return;
+
+  ctx.clearRect(0, 0, w, h);
+  ctx.drawImage(src, 0, 0);
+  const img = ctx.getImageData(0, 0, w, h);
+  const data = img.data;
+  const sw = stack.sliceW;
+  const startX = 24 * sw;
+
+  for (let y = 0; y < h; y++) {
+    const rowOff = y * w;
+    for (let x = startX; x < w; x++) {
+      const i = (rowOff + x) * 4;
+      const a = data[i + 3];
+      if (a <= 32) continue;
+
+      const r = data[i];
+      const g = data[i + 1];
+      const b = data[i + 2];
+      if (b > 100 && b > r * 1.7 && b > g * 1.4) {
+        const shade = Math.max(0.65, Math.min(1.18, b / 180));
+        data[i] = Math.min(255, Math.round(hatRgb[0] * shade));
+        data[i + 1] = Math.min(255, Math.round(hatRgb[1] * shade));
+        data[i + 2] = Math.min(255, Math.round(hatRgb[2] * shade));
+      }
+    }
+  }
+
+  ctx.putImageData(img, 0, 0);
+  stack.image = canvas;
 }
 
 /**

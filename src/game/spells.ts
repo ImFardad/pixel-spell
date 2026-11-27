@@ -1,6 +1,6 @@
 import type { CrystalColor } from "../engine/stackRenderer";
 
-export type SpellId = "none" | "fireball" | "lightning" | "arcana";
+export type SpellId = "none" | "fireball" | "lightning" | "arcana" | "venom";
 export type SpellKind = "none" | "charge_projectile" | "beam_channel";
 export type SpellModeId =
   | "bolt"
@@ -11,7 +11,10 @@ export type SpellModeId =
   | "storm_orb"
   | "curve_card"
   | "ricochet_ring"
-  | "recall_blade";
+  | "recall_blade"
+  | "acid_flask"
+  | "miasma_flask"
+  | "venom_pour";
 export type HandSide = "left" | "right";
 export type ShiftAbilityId = "none" | "blink" | "cloak" | "timeback" | "demon";
 
@@ -196,6 +199,47 @@ export const SPELLS: Record<SpellId, SpellDef> = {
     chargedCooldown: 0.28,
     followDuration: 0.14,
   },
+  venom: {
+    id: "venom",
+    kind: "charge_projectile",
+    label: "Venom",
+    crystalColor: {
+      outer: [52, 214, 62],
+      core: [224, 255, 168],
+    },
+    modes: [
+      { id: "acid_flask", label: "Acid Flask", shortLabel: "FLASK" },
+      {
+        id: "miasma_flask",
+        label: "Miasma Flask",
+        shortLabel: "GAS",
+        crystalColor: {
+          outer: [28, 186, 126],
+          core: [198, 255, 228],
+        },
+      },
+      {
+        id: "venom_pour",
+        label: "Venom Pour",
+        shortLabel: "POUR",
+        crystalColor: {
+          outer: [108, 238, 48],
+          core: [240, 255, 198],
+        },
+      },
+    ],
+    maxCapacity: 100,
+    minCost: 22,
+    maxCost: 68,
+    chargeTime: 0.78,
+    drainRate: 0,
+    tapDuration: 0,
+    regenRate: 30,
+    regenDelay: 0.42,
+    tapCooldown: 0.24,
+    chargedCooldown: 0.48,
+    followDuration: 0.26,
+  },
 };
 
 export const SHIFT_ABILITIES: Record<ShiftAbilityId, ShiftAbilityDef> = {
@@ -253,6 +297,7 @@ export const SPELL_LIST: readonly SpellDef[] = [
   SPELLS.fireball,
   SPELLS.lightning,
   SPELLS.arcana,
+  SPELLS.venom,
 ];
 export const SHIFT_ABILITY_LIST: readonly ShiftAbilityDef[] = [
   SHIFT_ABILITIES.none,

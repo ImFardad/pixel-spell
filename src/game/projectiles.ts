@@ -1,15 +1,17 @@
 import { PAL, type PixelFxInstance } from "@pixelfx/core/index.js";
 import type { VfxManager } from "../engine/vfx";
+import * as acidFlask from "../fx/acidFlask";
 import * as isoFireball from "../fx/isoFireball";
 import * as moltenBall from "../fx/moltenBall";
 import * as stormOrb from "../fx/stormOrb";
-import type { StrawDummy } from "./dummy";
+import type { DamageableTarget } from "./dummy";
 import type { SmokeInteractor, SmokeManager } from "./smoke";
 import type { HandSide } from "./spells";
 import { WALL_HEIGHT, type StoneWall } from "./wall";
 import { ISO_SQUASH, screenToWorld, worldToScreen, type IsoWorld } from "./world";
 
 interface Fireball {
+  ownerId: string;
   wx: number;
   wy: number;
   /** Velocity in un-squashed floor art-pixels/sec. */
@@ -26,6 +28,7 @@ interface Fireball {
 }
 
 interface MoltenLob {
+  ownerId: string;
   wx: number;
   wy: number;
   vwx: number;
@@ -40,6 +43,50 @@ interface MoltenLob {
 }
 
 interface LavaPool {
+  ownerId: string;
+  wx: number;
+  wy: number;
+  radiusW: number;
+  life: number;
+  maxLife: number;
+  tickTimer: number;
+  tickDamage: number;
+}
+
+interface AcidFlask {
+  ownerId: string;
+  kind: "acid" | "miasma";
+  wx: number;
+  wy: number;
+  vwx: number;
+  vwy: number;
+  z: number;
+  vz: number;
+  gravity: number;
+  power: number;
+  chargeLevel: number;
+  isSubDroplet: boolean;
+  isPourSpill?: boolean;
+  fx: PixelFxInstance;
+}
+
+interface AcidPool {
+  id: number;
+  ownerId: string;
+  wx: number;
+  wy: number;
+  radiusW: number;
+  life: number;
+  maxLife: number;
+  tickTimer: number;
+  tickDamage: number;
+  seed: number;
+  links: number[];
+  slowFactor?: number;
+}
+
+interface MiasmaZone {
+  ownerId: string;
   wx: number;
   wy: number;
   radiusW: number;
@@ -50,6 +97,7 @@ interface LavaPool {
 }
 
 interface PendingSkyStrike {
+  ownerId: string;
   wx: number;
   wy: number;
   delay: number;
@@ -61,6 +109,7 @@ interface PendingSkyStrike {
 }
 
 interface ElectricZone {
+  ownerId: string;
   wx: number;
   wy: number;
   radiusW: number;
@@ -71,6 +120,7 @@ interface ElectricZone {
 }
 
 interface TwinFireballVortex {
+  ownerId: string;
   wx: number;
   wy: number;
   vfx: number;
@@ -89,6 +139,7 @@ interface TwinFireballVortex {
 }
 
 interface StormOrb {
+  ownerId: string;
   id: number;
   wx: number;
   wy: number;
@@ -100,6 +151,7 @@ interface StormOrb {
   dragVelFx: number;
   dragVelFy: number;
   grabbedBy: HandSide | null;
+  grabbedByOwnerId: string | null;
   dragTouched: boolean;
   isFlung: boolean;
   zHeight: number;
@@ -118,6 +170,7 @@ interface StormOrb {
 }
 
 interface ArcanaCard {
+  ownerId: string;
   wx: number;
   wy: number;
   path: Array<{ wx: number; wy: number }>;
@@ -134,6 +187,7 @@ interface ArcanaCard {
 }
 
 interface DelayedCardSpawn {
+  ownerId: string;
   delay: number;
   path: Array<{ wx: number; wy: number }>;
   zHeight: number;
@@ -142,6 +196,7 @@ interface DelayedCardSpawn {
 }
 
 interface ArcanaRing {
+  ownerId: string;
   ownerSide: HandSide;
   wx: number;
   wy: number;
@@ -154,17 +209,18 @@ interface ArcanaRing {
   bounces: number;
   maxBounces: number;
   chargeLevel: number;
-  lastHitDummy: StrawDummy | null;
+  lastHitDummy: DamageableTarget | null;
   dummyGraceTimer: number;
   loopVolleyId: number | null;
   loopTargetBlade: RecallBlade | null;
-  loopDummyTimers: Map<StrawDummy, number>;
+  loopDummyTimers: Map<DamageableTarget, number>;
   life: number;
   maxLife: number;
   fx: PixelFxInstance;
 }
 
 interface RecallBlade {
+  ownerId: string;
   ownerSide: HandSide;
   volleyId: number;
   bladeIndex: number;
@@ -184,13 +240,13 @@ interface RecallBlade {
   orbitAngle: number;
   orbitRadius: number;
   orbitTimer: number;
-  orbitDamageTimers: Map<StrawDummy, number>;
+  orbitDamageTimers: Map<DamageableTarget, number>;
   outboundDamage: number;
   recallDamage: number;
   distTraveled: number;
   maxDist: number;
   plantedTimer: number;
-  hitDummies: Set<StrawDummy>;
+  hitDummies: Set<DamageableTarget>;
   fx: PixelFxInstance;
 }
 
@@ -203,18 +259,49 @@ export class ProjectileManager {
   private twinFireballs: TwinFireballVortex[] = [];
   private lobs: MoltenLob[] = [];
   private lavaPools: LavaPool[] = [];
+  private acidFlasks: AcidFlask[] = [];
+  private acidPools: AcidPool[] = [];
+  private miasmaZones: MiasmaZone[] = [];
   private skyStrikes: PendingSkyStrike[] = [];
   private electricZones: ElectricZone[] = [];
   private orbs: StormOrb[] = [];
   private nextOrbId = 1;
+  private nextAcidPoolId = 1;
+  private acidLayerCanvas: HTMLCanvasElement | null = null;
+  private acidLayerCtx: CanvasRenderingContext2D | null = null;
   private cards: ArcanaCard[] = [];
   private delayedCards: DelayedCardSpawn[] = [];
   private rings: ArcanaRing[] = [];
   private blades: RecallBlade[] = [];
   private nextBladeVolleyId = 1;
   private elapsedTime = 0;
-  private lastFullRecallSide: HandSide | null = null;
-  private lastFullRecallTime = -999;
+  private lastFullRecallByOwner = new Map<string, { side: HandSide; time: number }>();
+
+  private static canHit(ownerId: string, d: DamageableTarget): boolean {
+    return d.isAlive && d.ownerId !== ownerId;
+  }
+
+  cleanupOwner(ownerId: string, vfx: VfxManager): void {
+    for (const orb of this.orbs) {
+      if (orb.grabbedByOwnerId === ownerId) {
+        orb.grabbedByOwnerId = null;
+        orb.grabbedBy = null;
+      }
+    }
+    for (let i = this.blades.length - 1; i >= 0; i--) {
+      const b = this.blades[i];
+      if (b.ownerId === ownerId) {
+        vfx.removeFx(b.fx);
+        this.blades.splice(i, 1);
+      }
+    }
+    for (let i = this.delayedCards.length - 1; i >= 0; i--) {
+      if (this.delayedCards[i].ownerId === ownerId) {
+        this.delayedCards.splice(i, 1);
+      }
+    }
+    this.lastFullRecallByOwner.delete(ownerId);
+  }
 
   private static pointSegDist(
     px: number,
@@ -249,6 +336,24 @@ export class ProjectileManager {
     return false;
   }
 
+  private static solveParabolicArc(
+    startWx: number,
+    startWy: number,
+    targetWx: number,
+    targetWy: number,
+    startZ: number,
+    peakZ: number,
+    flightTime: number,
+  ): { vwx: number; vwy: number; vz: number; gravity: number } {
+    const s = (Math.sqrt(2 * (peakZ - startZ)) + Math.sqrt(2 * peakZ)) / flightTime;
+    return {
+      vwx: (targetWx - startWx) / flightTime,
+      vwy: (targetWy - startWy) / flightTime,
+      vz: s * Math.sqrt(2 * (peakZ - startZ)),
+      gravity: s * s,
+    };
+  }
+
   spawnMoltenLob(
     startWx: number,
     startWy: number,
@@ -258,6 +363,7 @@ export class ProjectileManager {
     chargeLevel: number,
     vfx: VfxManager,
     isSubDroplet = false,
+    ownerId = "local",
   ): void {
     const c = Math.max(0, Math.min(1, chargeLevel));
     const startPos = worldToScreen(startWx, startWy);
@@ -272,10 +378,15 @@ export class ProjectileManager {
       ? Math.max(startZ + 22, 34 + Math.random() * 14)
       : Math.max(startZ + 40, 66 + c * 26);
 
-    // Closed-form parabolic solve so peak height hits peakZ and z reaches 0 at target
-    const s = (Math.sqrt(2 * (peakZ - startZ)) + Math.sqrt(2 * peakZ)) / flightTime;
-    const gravity = s * s;
-    const vz = s * Math.sqrt(2 * (peakZ - startZ));
+    const arc = ProjectileManager.solveParabolicArc(
+      startWx,
+      startWy,
+      targetWx,
+      targetWy,
+      startZ,
+      peakZ,
+      flightTime,
+    );
 
     const radius = isSubDroplet ? 1.85 : 2.9 + c * 1.4;
     const power = isSubDroplet ? 0.55 : 0.9 + c * 0.65;
@@ -294,16 +405,274 @@ export class ProjectileManager {
     );
 
     this.lobs.push({
+      ownerId,
       wx: startWx,
       wy: startWy,
-      vwx: (targetWx - startWx) / flightTime,
-      vwy: (targetWy - startWy) / flightTime,
+      vwx: arc.vwx,
+      vwy: arc.vwy,
       z: startZ,
-      vz,
-      gravity,
+      vz: arc.vz,
+      gravity: arc.gravity,
       power,
       chargeLevel: c,
       isSubDroplet,
+      fx,
+    });
+  }
+
+  private launchFlask(
+    kind: "acid" | "miasma",
+    startWx: number,
+    startWy: number,
+    targetWx: number,
+    targetWy: number,
+    startZ: number,
+    chargeLevel: number,
+    vfx: VfxManager,
+    isSubDroplet = false,
+    ownerId = "local",
+  ): void {
+    const c = Math.max(0, Math.min(1, chargeLevel));
+    const startPos = worldToScreen(startWx, startWy);
+    const endPos = worldToScreen(targetWx, targetWy);
+    const distFloor = Math.hypot(endPos.sx - startPos.sx, (endPos.sy - startPos.sy) / ISO_SQUASH);
+    const distFrac = Math.min(1, distFloor / 210);
+
+    const flightTime = isSubDroplet
+      ? 0.46 + Math.random() * 0.16
+      : 0.78 + distFrac * 0.36;
+    const peakZ = isSubDroplet
+      ? Math.max(startZ + 20, 30 + Math.random() * 12)
+      : Math.max(startZ + 38, 62 + c * 22);
+
+    const arc = ProjectileManager.solveParabolicArc(
+      startWx,
+      startWy,
+      targetWx,
+      targetWy,
+      startZ,
+      peakZ,
+      flightTime,
+    );
+
+    const radius = isSubDroplet ? 1.75 : 3.2 + c * 0.9;
+    const power = isSubDroplet ? 0.55 : 0.92 + c * 0.58;
+
+    const fx = vfx.spawnAttachedFx(
+      acidFlask,
+      {
+        x: Math.round(startPos.sx),
+        y: Math.round(startPos.sy - startZ),
+        palette: PAL.fire,
+        radius,
+        isMiasma: kind === "miasma",
+        light: isSubDroplet ? 0.55 : 0.78 + c * 0.2,
+      },
+      "over",
+      startPos.sy,
+    );
+
+    this.acidFlasks.push({
+      ownerId,
+      kind,
+      wx: startWx,
+      wy: startWy,
+      vwx: arc.vwx,
+      vwy: arc.vwy,
+      z: startZ,
+      vz: arc.vz,
+      gravity: arc.gravity,
+      power,
+      chargeLevel: c,
+      isSubDroplet,
+      fx,
+    });
+  }
+
+  spawnAcidFlask(
+    startWx: number,
+    startWy: number,
+    targetWx: number,
+    targetWy: number,
+    startZ: number,
+    chargeLevel: number,
+    vfx: VfxManager,
+    isSubDroplet = false,
+    ownerId = "local",
+  ): void {
+    this.launchFlask(
+      "acid",
+      startWx,
+      startWy,
+      targetWx,
+      targetWy,
+      startZ,
+      chargeLevel,
+      vfx,
+      isSubDroplet,
+      ownerId,
+    );
+  }
+
+  spawnMiasmaFlask(
+    startWx: number,
+    startWy: number,
+    targetWx: number,
+    targetWy: number,
+    startZ: number,
+    chargeLevel: number,
+    vfx: VfxManager,
+    ownerId = "local",
+  ): void {
+    this.launchFlask(
+      "miasma",
+      startWx,
+      startWy,
+      targetWx,
+      targetWy,
+      startZ,
+      chargeLevel,
+      vfx,
+      false,
+      ownerId,
+    );
+  }
+
+  private addOrMergeAcidPool(
+    params: {
+      ownerId: string;
+      wx: number;
+      wy: number;
+      radiusW: number;
+      maxLife: number;
+      tickTimer: number;
+      tickDamage: number;
+      slowFactor?: number;
+    },
+    walls: readonly StoneWall[],
+  ): void {
+    const mergeRadius = 0.44;
+    for (const existing of this.acidPools) {
+      if (existing.ownerId !== params.ownerId) continue;
+      if (Math.hypot(existing.wx - params.wx, existing.wy - params.wy) <= mergeRadius) {
+        existing.life = 0;
+        existing.maxLife = Math.max(existing.maxLife, params.maxLife);
+        existing.radiusW = Math.min(1.05, Math.max(existing.radiusW, params.radiusW));
+        existing.tickDamage = Math.max(existing.tickDamage, params.tickDamage);
+        if (params.slowFactor !== undefined) {
+          existing.slowFactor =
+            existing.slowFactor !== undefined
+              ? Math.min(existing.slowFactor, params.slowFactor)
+              : params.slowFactor;
+        }
+        return;
+      }
+    }
+
+    const MAX_ACID_POOLS = 44;
+    if (this.acidPools.length >= MAX_ACID_POOLS) {
+      this.acidPools.shift();
+    }
+
+    const candidates: Array<{ id: number; dist: number }> = [];
+    for (const other of this.acidPools) {
+      const span = Math.max(params.radiusW, other.radiusW) * 1.95;
+      const dist = Math.hypot(params.wx - other.wx, params.wy - other.wy);
+      if (dist > span) continue;
+      if (
+        walls.length > 0 &&
+        ProjectileManager.isBlockedByWall(params.wx, params.wy, other.wx, other.wy, walls, 0.05)
+      ) {
+        continue;
+      }
+      candidates.push({ id: other.id, dist });
+    }
+    candidates.sort((a, b) => a.dist - b.dist);
+    const links = candidates.slice(0, 3).map((c) => c.id);
+
+    this.acidPools.push({
+      id: this.nextAcidPoolId++,
+      ownerId: params.ownerId,
+      wx: params.wx,
+      wy: params.wy,
+      radiusW: params.radiusW,
+      life: 0,
+      maxLife: params.maxLife,
+      tickTimer: params.tickTimer,
+      tickDamage: params.tickDamage,
+      seed: Math.random() * 100,
+      links,
+      slowFactor: params.slowFactor,
+    });
+  }
+
+  spawnVenomSpill(
+    startWx: number,
+    startWy: number,
+    targetWx: number,
+    targetWy: number,
+    startZ: number,
+    isFlung: boolean,
+    vfx: VfxManager,
+    walls: readonly StoneWall[],
+    ownerId = "local",
+  ): void {
+    if (!isFlung) {
+      this.addOrMergeAcidPool(
+        {
+          ownerId,
+          wx: targetWx,
+          wy: targetWy,
+          radiusW: 0.72,
+          maxLife: 5.5,
+          tickTimer: 0.25,
+          tickDamage: 6,
+          slowFactor: 0.48,
+        },
+        walls,
+      );
+      return;
+    }
+
+    const startPos = worldToScreen(startWx, startWy);
+    const flightTime = 0.24 + Math.random() * 0.1;
+    const peakZ = Math.max(startZ + 10, 22);
+    const arc = ProjectileManager.solveParabolicArc(
+      startWx,
+      startWy,
+      targetWx,
+      targetWy,
+      startZ,
+      peakZ,
+      flightTime,
+    );
+    const fx = vfx.spawnAttachedFx(
+      acidFlask,
+      {
+        x: Math.round(startPos.sx),
+        y: Math.round(startPos.sy - startZ),
+        palette: PAL.fire,
+        radius: 1.85,
+        isMiasma: false,
+        light: 0.6,
+      },
+      "over",
+      startPos.sy,
+    );
+    this.acidFlasks.push({
+      ownerId,
+      kind: "acid",
+      wx: startWx,
+      wy: startWy,
+      vwx: arc.vwx,
+      vwy: arc.vwy,
+      z: startZ,
+      vz: arc.vz,
+      gravity: arc.gravity,
+      power: 0.68,
+      chargeLevel: 0.2,
+      isSubDroplet: true,
+      isPourSpill: true,
       fx,
     });
   }
@@ -315,6 +684,7 @@ export class ProjectileManager {
     vfx: VfxManager,
     walls: readonly StoneWall[],
     extraDelay = 0,
+    ownerId = "local",
   ): void {
     const c = Math.max(0, Math.min(1, chargeLevel));
     const delay = 0.65 + extraDelay;
@@ -327,6 +697,7 @@ export class ProjectileManager {
     const pos = worldToScreen(targetWx, targetWy);
     vfx.spawnSkyStrike(pos.sx, pos.sy, delay, radiusPx, power, pos.sy + 1, walls);
     this.skyStrikes.push({
+      ownerId,
       wx: targetWx,
       wy: targetWy,
       delay,
@@ -346,6 +717,7 @@ export class ProjectileManager {
     zHeight: number,
     chargeLevel: number,
     vfx: VfxManager,
+    ownerId = "local",
   ): void {
     const c = Math.max(0, Math.min(1, chargeLevel));
     const len = Math.hypot(dirFx, dirFy) || 1;
@@ -363,6 +735,7 @@ export class ProjectileManager {
     const fx = vfx.spawnStormOrb(pos.sx, pos.sy - zHeight, radius, power, pos.sy);
 
     this.orbs.push({
+      ownerId,
       id: this.nextOrbId++,
       wx: startWx,
       wy: startWy,
@@ -374,6 +747,7 @@ export class ProjectileManager {
       dragVelFx: 0,
       dragVelFy: 0,
       grabbedBy: null,
+      grabbedByOwnerId: null,
       dragTouched: false,
       isFlung: false,
       zHeight,
@@ -408,7 +782,14 @@ export class ProjectileManager {
     let bestScore = Infinity;
 
     for (const orb of this.orbs) {
-      if (orb.shrinking || orb.life >= orb.maxLife || orb.grabbedBy !== null) continue;
+      if (
+        orb.shrinking ||
+        orb.life >= orb.maxLife ||
+        orb.grabbedBy !== null ||
+        orb.grabbedByOwnerId !== null
+      ) {
+        continue;
+      }
       const pos = worldToScreen(orb.wx, orb.wy);
       const dxF = pos.sx - wizSx;
       const dyF = (pos.sy - wizSy) / ISO_SQUASH;
@@ -460,11 +841,14 @@ export class ProjectileManager {
     dt: number,
     world: IsoWorld,
     walls: readonly StoneWall[],
+    ownerId = "local",
   ): { sx: number; sy: number; groundSy: number; zHeight: number } | null {
     const orb = this.orbs.find((o) => o.id === orbId);
     if (!orb || orb.shrinking || orb.life >= orb.maxLife) return null;
+    if (orb.grabbedByOwnerId !== null && orb.grabbedByOwnerId !== ownerId) return null;
 
     orb.grabbedBy = side;
+    orb.grabbedByOwnerId = ownerId;
     orb.dragTouched = true;
     orb.isFlung = false;
 
@@ -568,8 +952,10 @@ export class ProjectileManager {
     };
   }
 
-  releaseStormOrb(orbId: number, side: HandSide, world: IsoWorld): boolean {
-    const orb = this.orbs.find((o) => o.id === orbId && o.grabbedBy === side);
+  releaseStormOrb(orbId: number, side: HandSide, world: IsoWorld, ownerId = "local"): boolean {
+    const orb = this.orbs.find(
+      (o) => o.id === orbId && o.grabbedBy === side && o.grabbedByOwnerId === ownerId,
+    );
     if (!orb) return false;
     this.finishOrbRelease(orb, world);
     return true;
@@ -577,6 +963,7 @@ export class ProjectileManager {
 
   private finishOrbRelease(orb: StormOrb, world: IsoWorld): void {
     orb.grabbedBy = null;
+    orb.grabbedByOwnerId = null;
     orb.dragTouched = false;
 
     const throwSpeed = Math.hypot(orb.dragVelFx, orb.dragVelFy);
@@ -622,6 +1009,7 @@ export class ProjectileManager {
   }
 
   private launchArcanaCard(
+    ownerId: string,
     path: Array<{ wx: number; wy: number }>,
     zHeight: number,
     damage: number,
@@ -640,6 +1028,7 @@ export class ProjectileManager {
     const fx = vfx.spawnArcanaCard(pos.sx, pos.sy - zHeight, angle, pos.sy);
 
     this.cards.push({
+      ownerId,
       wx: p0.wx,
       wy: p0.wy,
       path,
@@ -661,6 +1050,7 @@ export class ProjectileManager {
     zHeight: number,
     chargeLevel: number,
     vfx: VfxManager,
+    ownerId = "local",
   ): void {
     if (path.length === 0) return;
     const c = Math.max(0, Math.min(1, chargeLevel));
@@ -668,11 +1058,12 @@ export class ProjectileManager {
     const isHeavy = c >= 0.55;
     const firstDmg = isCurved ? 22 : 16;
 
-    this.launchArcanaCard(path, zHeight, firstDmg, isHeavy, vfx);
+    this.launchArcanaCard(ownerId, path, zHeight, firstDmg, isHeavy, vfx);
 
     if (isHeavy) {
       for (let k = 1; k <= 2; k++) {
         this.delayedCards.push({
+          ownerId,
           delay: k * 0.07,
           path,
           zHeight,
@@ -692,6 +1083,7 @@ export class ProjectileManager {
     zHeight: number,
     chargeLevel: number,
     vfx: VfxManager,
+    ownerId = "local",
   ): void {
     const c = Math.max(0, Math.min(1, chargeLevel));
     const len = Math.hypot(dirFx, dirFy) || 1;
@@ -710,6 +1102,7 @@ export class ProjectileManager {
     fx.options.vy = uy * speed * ISO_SQUASH;
 
     this.rings.push({
+      ownerId,
       ownerSide: side,
       wx: startWx,
       wy: startWy,
@@ -726,20 +1119,26 @@ export class ProjectileManager {
       dummyGraceTimer: 0,
       loopVolleyId: null,
       loopTargetBlade: null,
-      loopDummyTimers: new Map<StrawDummy, number>(),
+      loopDummyTimers: new Map<DamageableTarget, number>(),
       life: 0,
       maxLife,
       fx,
     });
   }
 
-  hasLockedLoopRing(side: HandSide): boolean {
-    return this.rings.some((r) => r.ownerSide === side && r.loopVolleyId !== null);
+  hasLockedLoopRing(side: HandSide, ownerId = "local"): boolean {
+    return this.rings.some(
+      (r) => r.ownerId === ownerId && r.ownerSide === side && r.loopVolleyId !== null,
+    );
   }
 
-  hasPlantedBlades(side: HandSide): boolean {
+  hasPlantedBlades(side: HandSide, ownerId = "local"): boolean {
     return this.blades.some(
-      (b) => b.ownerSide === side && b.state !== "recall" && b.state !== "orbit",
+      (b) =>
+        b.ownerId === ownerId &&
+        b.ownerSide === side &&
+        b.state !== "recall" &&
+        b.state !== "orbit",
     );
   }
 
@@ -752,6 +1151,7 @@ export class ProjectileManager {
     zHeight: number,
     chargeLevel: number,
     vfx: VfxManager,
+    ownerId = "local",
   ): void {
     const c = Math.max(0, Math.min(1, chargeLevel));
     const baseAngle = Math.atan2(dirFy, dirFx);
@@ -771,8 +1171,9 @@ export class ProjectileManager {
       const screenAngle = Math.atan2(uy * ISO_SQUASH, ux);
 
       const orbited =
-        this.blades.find((b) => b.state === "orbit" && b.ownerSide === side) ??
-        this.blades.find((b) => b.state === "orbit");
+        this.blades.find(
+          (b) => b.state === "orbit" && b.ownerId === ownerId && b.ownerSide === side,
+        ) ?? this.blades.find((b) => b.state === "orbit" && b.ownerId === ownerId);
 
       if (orbited) {
         orbited.ownerSide = side;
@@ -807,6 +1208,7 @@ export class ProjectileManager {
       fx.options.embedAge = 0;
       fx.options.sideSign = ux >= 0 ? 1 : -1;
       this.blades.push({
+        ownerId,
         ownerSide: side,
         volleyId,
         bladeIndex: idx,
@@ -826,24 +1228,26 @@ export class ProjectileManager {
         orbitAngle: 0,
         orbitRadius: 36,
         orbitTimer: 0,
-        orbitDamageTimers: new Map<StrawDummy, number>(),
+        orbitDamageTimers: new Map<DamageableTarget, number>(),
         outboundDamage,
         recallDamage,
         distTraveled: 0,
         maxDist,
         plantedTimer: 7.5,
-        hitDummies: new Set<StrawDummy>(),
+        hitDummies: new Set<DamageableTarget>(),
         fx,
       });
     }
   }
 
-  recallBlades(side: HandSide, _vfx: VfxManager): number {
+  recallBlades(side: HandSide, _vfx: VfxManager, ownerId = "local"): number {
     let count = 0;
     let recalledFullCharge = false;
     let allPlanted = true;
     for (const b of this.blades) {
-      if (b.ownerSide !== side || b.state === "recall" || b.state === "orbit") continue;
+      if (b.ownerId !== ownerId || b.ownerSide !== side || b.state === "recall" || b.state === "orbit") {
+        continue;
+      }
       if (b.state === "fly") {
         allPlanted = false;
       } else if (b.state === "planted_wall") {
@@ -861,24 +1265,28 @@ export class ProjectileManager {
       count++;
     }
 
+    const lastRecall = this.lastFullRecallByOwner.get(ownerId);
     if (recalledFullCharge && allPlanted) {
       if (
-        this.lastFullRecallSide !== null &&
-        this.lastFullRecallSide !== side &&
-        this.elapsedTime - this.lastFullRecallTime <= 0.35
+        lastRecall &&
+        lastRecall.side !== side &&
+        this.elapsedTime - lastRecall.time <= 0.35
       ) {
         for (const b of this.blades) {
-          if (b.chargeLevel >= 0.85 && (b.state === "recall" || b.state === "orbit")) {
+          if (
+            b.ownerId === ownerId &&
+            b.chargeLevel >= 0.85 &&
+            (b.state === "recall" || b.state === "orbit")
+          ) {
             b.orbitPending = true;
           }
         }
-        this.lastFullRecallSide = null;
+        this.lastFullRecallByOwner.delete(ownerId);
       } else {
-        this.lastFullRecallSide = side;
-        this.lastFullRecallTime = this.elapsedTime;
+        this.lastFullRecallByOwner.set(ownerId, { side, time: this.elapsedTime });
       }
     } else if (recalledFullCharge && !allPlanted) {
-      this.lastFullRecallSide = null;
+      this.lastFullRecallByOwner.delete(ownerId);
     }
 
     return count;
@@ -892,6 +1300,7 @@ export class ProjectileManager {
     zHeight: number,
     chargeLevel: number,
     vfx: VfxManager,
+    ownerId = "local",
   ): void {
     const c = Math.max(0, Math.min(1, chargeLevel));
     const len = Math.hypot(dirFx, dirFy) || 1;
@@ -908,7 +1317,7 @@ export class ProjectileManager {
     if (c >= 0.85) {
       for (let i = this.fireballs.length - 1; i >= 0; i--) {
         const other = this.fireballs[i];
-        if (other.chargeLevel < 0.85 || other.life > 0.28) continue;
+        if (other.ownerId !== ownerId || other.chargeLevel < 0.85 || other.life > 0.28) continue;
         if (other.ux * ux + other.uy * uy < 0.65) continue;
 
         this.fireballs.splice(i, 1);
@@ -948,6 +1357,7 @@ export class ProjectileManager {
         const vortexSpeed = 168;
 
         this.twinFireballs.push({
+          ownerId,
           wx: midWx,
           wy: midWy,
           vfx: mux * vortexSpeed,
@@ -983,6 +1393,7 @@ export class ProjectileManager {
     );
 
     this.fireballs.push({
+      ownerId,
       wx: startWx,
       wy: startWy,
       vfx: ux * speed,
@@ -1003,10 +1414,10 @@ export class ProjectileManager {
     world: IsoWorld,
     vfx: VfxManager,
     smoke: SmokeManager,
-    dummies: readonly StrawDummy[],
+    dummies: readonly DamageableTarget[],
     walls: readonly StoneWall[],
     onImpact: (shakeMag: number, chargeLevel: number) => void,
-    wizardPos?: { wx: number; wy: number; sx: number; sy: number },
+    casterPositions?: ReadonlyMap<string, { wx: number; wy: number; sx: number; sy: number }>,
   ): void {
     this.elapsedTime += dt;
     for (let i = this.fireballs.length - 1; i >= 0; i--) {
@@ -1048,11 +1459,11 @@ export class ProjectileManager {
       fb.fx.options.y = Math.round(pos.sy - fb.zHeight);
       vfx.setSortY(fb.fx, pos.sy);
 
-      let hitDummy: StrawDummy | null = null;
+      let hitDummy: DamageableTarget | null = null;
       if (!hitWall) {
         const hitRadiusExtra = 0.34 + fb.chargeLevel * 0.24;
         for (const d of dummies) {
-          if (!d.isAlive) continue;
+          if (!ProjectileManager.canHit(fb.ownerId, d)) continue;
           if (Math.hypot(fb.wx - d.wx, fb.wy - d.wy) <= d.radius + hitRadiusExtra) {
             hitDummy = d;
             break;
@@ -1171,10 +1582,10 @@ export class ProjectileManager {
       v.fxB.options.angle = Math.atan2(tanBy, tanBx);
       vfx.setSortY(v.fxB, bSy + 0.5);
 
-      let hitDummy: StrawDummy | null = null;
+      let hitDummy: DamageableTarget | null = null;
       if (!hitWall) {
         for (const d of dummies) {
-          if (!d.isAlive) continue;
+          if (!ProjectileManager.canHit(v.ownerId, d)) continue;
           if (
             Math.hypot(v.wx - d.wx, v.wy - d.wy) <= d.radius + 0.62 &&
             !ProjectileManager.isBlockedByWall(v.wx, v.wy, d.wx, d.wy, walls, 0.05)
@@ -1189,7 +1600,7 @@ export class ProjectileManager {
       if (!hitWall && !hitEdge && !hitDummy && v.tickTimer <= 0) {
         v.tickTimer = 0.16;
         for (const d of dummies) {
-          if (!d.isAlive) continue;
+          if (!ProjectileManager.canHit(v.ownerId, d)) continue;
           if (
             Math.hypot(v.wx - d.wx, v.wy - d.wy) <= 2.05 + d.radius &&
             !ProjectileManager.isBlockedByWall(v.wx, v.wy, d.wx, d.wy, walls, 0.05)
@@ -1253,7 +1664,7 @@ export class ProjectileManager {
         smoke.spawnImpactSmoke(smokePos.sx, smokePos.sy, 1.85, walls);
 
         for (const d of dummies) {
-          if (!d.isAlive) continue;
+          if (!ProjectileManager.canHit(v.ownerId, d)) continue;
           if (
             Math.hypot(v.wx - d.wx, v.wy - d.wy) <= 2.1 + d.radius &&
             !ProjectileManager.isBlockedByWall(v.wx, v.wy, d.wx, d.wy, walls, 0.05)
@@ -1324,7 +1735,7 @@ export class ProjectileManager {
       let directDummyHit = false;
       if (!lob.isSubDroplet && !hitWall && lob.vz < 0 && lob.z <= 24) {
         for (const d of dummies) {
-          if (!d.isAlive) continue;
+          if (!ProjectileManager.canHit(lob.ownerId, d)) continue;
           if (
             Math.hypot(lob.wx - d.wx, lob.wy - d.wy) <= d.radius + 0.35 &&
             !ProjectileManager.isBlockedByWall(lob.wx, lob.wy, d.wx, d.wy, walls, 0.05)
@@ -1362,7 +1773,7 @@ export class ProjectileManager {
         );
         const isHeavy = !lob.isSubDroplet && lob.chargeLevel >= 0.45;
         for (const d of dummies) {
-          if (!d.isAlive) continue;
+          if (!ProjectileManager.canHit(lob.ownerId, d)) continue;
           const dx = d.wx - lob.wx;
           const dy = d.wy - lob.wy;
           const dist = Math.hypot(dx, dy);
@@ -1381,6 +1792,7 @@ export class ProjectileManager {
         }
 
         this.lavaPools.push({
+          ownerId: lob.ownerId,
           wx: lob.wx,
           wy: lob.wy,
           radiusW: lob.isSubDroplet ? 0.55 : 0.85 + lob.chargeLevel * 0.45,
@@ -1399,7 +1811,7 @@ export class ProjectileManager {
             const rad = 0.95 + Math.random() * 0.85;
             const tx = Math.max(-clampLim, Math.min(clampLim, lob.wx + Math.cos(ang) * rad));
             const ty = Math.max(-clampLim, Math.min(clampLim, lob.wy + Math.sin(ang) * rad));
-            this.spawnMoltenLob(lob.wx, lob.wy, tx, ty, 5, 0.25, vfx, true);
+            this.spawnMoltenLob(lob.wx, lob.wy, tx, ty, 5, 0.25, vfx, true, lob.ownerId);
           }
         }
 
@@ -1425,13 +1837,326 @@ export class ProjectileManager {
       if (pool.tickTimer <= 0) {
         pool.tickTimer = 0.45;
         for (const d of dummies) {
-          if (!d.isAlive) continue;
+          if (!ProjectileManager.canHit(pool.ownerId, d)) continue;
           if (
             Math.hypot(d.wx - pool.wx, d.wy - pool.wy) <= pool.radiusW + d.radius * 0.5 &&
             !ProjectileManager.isBlockedByWall(pool.wx, pool.wy, d.wx, d.wy, walls, 0.05)
           ) {
             d.takeDamage(pool.tickDamage, 0, 0, false, "burn");
             d.applyBurn(1.8, 4);
+          }
+        }
+      }
+    }
+
+    // 3b) Update parabolic Acid Flasks & shattering splash
+    for (let i = this.acidFlasks.length - 1; i >= 0; i--) {
+      const flask = this.acidFlasks[i];
+      const prevWx = flask.wx;
+      const prevWy = flask.wy;
+
+      flask.wx += flask.vwx * dt;
+      flask.wy += flask.vwy * dt;
+      flask.vz -= flask.gravity * dt;
+      flask.z += flask.vz * dt;
+
+      let hitWall = false;
+      if (flask.z < WALL_HEIGHT) {
+        let bestWallHit: { t: number; hitWx: number; hitWy: number; nx: number; ny: number } | null =
+          null;
+        for (const w of walls) {
+          const hit = w.raycast(prevWx, prevWy, flask.wx - prevWx, flask.wy - prevWy, 0.12);
+          if (hit && (!bestWallHit || hit.t < bestWallHit.t)) {
+            bestWallHit = hit;
+          }
+        }
+        if (bestWallHit && bestWallHit.t < 1) {
+          flask.wx = bestWallHit.hitWx + bestWallHit.nx * 0.16;
+          flask.wy = bestWallHit.hitWy + bestWallHit.ny * 0.16;
+          if (flask.isSubDroplet) {
+            const dot = flask.vwx * bestWallHit.nx + flask.vwy * bestWallHit.ny;
+            if (dot < 0) {
+              flask.vwx = (flask.vwx - 1.55 * dot * bestWallHit.nx) * 0.75;
+              flask.vwy = (flask.vwy - 1.55 * dot * bestWallHit.ny) * 0.75;
+            }
+          } else {
+            hitWall = true;
+          }
+        }
+      }
+
+      flask.wx = Math.max(-clampLim, Math.min(clampLim, flask.wx));
+      flask.wy = Math.max(-clampLim, Math.min(clampLim, flask.wy));
+
+      const pos = worldToScreen(flask.wx, flask.wy);
+      const velScreen = worldToScreen(flask.vwx, flask.vwy);
+      flask.fx.options.x = Math.round(pos.sx);
+      flask.fx.options.y = Math.round(pos.sy - Math.max(0, flask.z));
+      flask.fx.options.vx = velScreen.sx;
+      flask.fx.options.vy = velScreen.sy - flask.vz;
+      vfx.setSortY(flask.fx, flask.z >= WALL_HEIGHT ? pos.sy + 32 : pos.sy);
+
+      let directDummyHit = false;
+      if (!flask.isSubDroplet && !hitWall && flask.vz < 0 && flask.z <= 24) {
+        for (const d of dummies) {
+          if (!ProjectileManager.canHit(flask.ownerId, d)) continue;
+          if (
+            Math.hypot(flask.wx - d.wx, flask.wy - d.wy) <= d.radius + 0.35 &&
+            !ProjectileManager.isBlockedByWall(flask.wx, flask.wy, d.wx, d.wy, walls, 0.05)
+          ) {
+            directDummyHit = true;
+            break;
+          }
+        }
+      }
+
+      if (flask.z <= 0 || hitWall || directDummyHit) {
+        vfx.removeFx(flask.fx);
+        const landPos = worldToScreen(flask.wx, flask.wy);
+
+        if (flask.kind === "miasma") {
+          const cloudDur = 5.5 + flask.chargeLevel * 2.0;
+          const cloudRadiusW = 1.65 + flask.chargeLevel * 0.75;
+          const cloudRadiusPx = cloudRadiusW * 22.6;
+
+          vfx.spawnAcidSplash(
+            landPos.sx,
+            landPos.sy,
+            0.72 + flask.chargeLevel * 0.25,
+            landPos.sy,
+            walls,
+          );
+          vfx.spawnMiasmaCloud(
+            landPos.sx,
+            landPos.sy,
+            cloudRadiusPx,
+            cloudDur,
+            landPos.sy + 1,
+            walls,
+          );
+
+          for (let k = 0; k < 10; k++) {
+            const ang = (k / 10) * Math.PI * 2 + Math.random() * 0.5;
+            const sp = 14 + Math.random() * 24;
+            world.spawnDust(
+              landPos.sx + (Math.random() - 0.5) * 6,
+              landPos.sy - 3,
+              Math.cos(ang) * sp,
+              Math.sin(ang) * sp * 0.5 - 12 - Math.random() * 14,
+              k % 3 === 0 ? "#b8ffe6" : k % 2 === 0 ? "#3ef2b0" : "#188f64",
+            );
+          }
+
+          const shatterDmg = Math.round(8 + flask.chargeLevel * 10);
+          const isHeavy = flask.chargeLevel >= 0.45;
+          for (const d of dummies) {
+            if (!ProjectileManager.canHit(flask.ownerId, d)) continue;
+            if (
+              Math.hypot(d.wx - flask.wx, d.wy - flask.wy) <= d.radius + 0.95 &&
+              !ProjectileManager.isBlockedByWall(flask.wx, flask.wy, d.wx, d.wy, walls, 0.05)
+            ) {
+              const dPos = worldToScreen(d.wx, d.wy);
+              const dfx = dPos.sx - landPos.sx;
+              const dfy = (dPos.sy - landPos.sy) / ISO_SQUASH;
+              const dLen = Math.hypot(dfx, dfy) || 1;
+              d.takeDamage(shatterDmg, dfx / dLen, dfy / dLen, isHeavy, "poison");
+            }
+          }
+
+          this.miasmaZones.push({
+            ownerId: flask.ownerId,
+            wx: flask.wx,
+            wy: flask.wy,
+            radiusW: cloudRadiusW,
+            life: 0,
+            maxLife: cloudDur,
+            tickTimer: 0.32,
+            tickDamage: flask.chargeLevel >= 0.55 ? 8 : 5,
+          });
+
+          const shakeMag = 1.0 + flask.chargeLevel * 1.1;
+          const charge = flask.chargeLevel * 0.35;
+          this.acidFlasks.splice(i, 1);
+          onImpact(shakeMag, charge);
+          continue;
+        }
+
+        const poolDur = flask.isPourSpill
+          ? 5.5
+          : flask.isSubDroplet
+            ? 2.6
+            : 4.0 + flask.chargeLevel * 1.8;
+        const splashR = flask.isPourSpill
+          ? 0.78
+          : flask.isSubDroplet
+            ? 0.7
+            : 1.05 + flask.chargeLevel * 0.55;
+
+        vfx.spawnAcidSplash(
+          landPos.sx,
+          landPos.sy,
+          flask.isSubDroplet ? 0.52 : 0.88 + flask.chargeLevel * 0.35,
+          landPos.sy,
+          walls,
+        );
+        if (!flask.isPourSpill) {
+          smoke.spawnImpactSmoke(
+            landPos.sx,
+            landPos.sy,
+            flask.isSubDroplet ? 0.35 : 0.48 + flask.chargeLevel * 0.18,
+            walls,
+          );
+        }
+
+        const dustCount = flask.isSubDroplet ? 4 : 9;
+        for (let k = 0; k < dustCount; k++) {
+          const ang = (k / dustCount) * Math.PI * 2 + Math.random() * 0.5;
+          const sp = 14 + Math.random() * 24;
+          world.spawnDust(
+            landPos.sx + (Math.random() - 0.5) * 6,
+            landPos.sy - 3,
+            Math.cos(ang) * sp,
+            Math.sin(ang) * sp * 0.5 - 12 - Math.random() * 14,
+            k % 3 === 0 ? "#d8ff88" : k % 2 === 0 ? "#5cff4a" : "#229c3a",
+          );
+        }
+
+        const impactDmg = Math.round(flask.isSubDroplet ? 5 : 12 + flask.chargeLevel * 18);
+        const isHeavy = !flask.isSubDroplet && flask.chargeLevel >= 0.45;
+        for (const d of dummies) {
+          if (!ProjectileManager.canHit(flask.ownerId, d)) continue;
+          const dist = Math.hypot(d.wx - flask.wx, d.wy - flask.wy);
+          if (
+            dist <= d.radius + splashR &&
+            !ProjectileManager.isBlockedByWall(flask.wx, flask.wy, d.wx, d.wy, walls, 0.05)
+          ) {
+            const dPos = worldToScreen(d.wx, d.wy);
+            const lPos = worldToScreen(flask.wx, flask.wy);
+            const dfx = dPos.sx - lPos.sx;
+            const dfy = (dPos.sy - lPos.sy) / ISO_SQUASH;
+            const dLen = Math.hypot(dfx, dfy) || 1;
+            d.takeDamage(impactDmg, dfx / dLen, dfy / dLen, isHeavy, "poison");
+          }
+        }
+
+        this.addOrMergeAcidPool(
+          {
+            ownerId: flask.ownerId,
+            wx: flask.wx,
+            wy: flask.wy,
+            radiusW: flask.isPourSpill
+              ? 0.78
+              : flask.isSubDroplet
+                ? 0.58
+                : 0.92 + flask.chargeLevel * 0.48,
+            maxLife: poolDur,
+            tickTimer: 0.34,
+            tickDamage: flask.isPourSpill ? 6 : flask.isSubDroplet ? 4 : flask.chargeLevel >= 0.55 ? 8 : 5,
+            slowFactor: flask.isPourSpill ? 0.48 : undefined,
+          },
+          walls,
+        );
+
+        if (!flask.isSubDroplet && flask.chargeLevel >= 0.55) {
+          const dropCount = flask.chargeLevel >= 0.85 ? 3 : 2;
+          const baseAng = Math.random() * Math.PI * 2;
+          for (let k = 0; k < dropCount; k++) {
+            const ang = baseAng + (k / dropCount) * Math.PI * 2 + (Math.random() - 0.5) * 0.45;
+            const rad = 0.9 + Math.random() * 0.75;
+            const tx = Math.max(-clampLim, Math.min(clampLim, flask.wx + Math.cos(ang) * rad));
+            const ty = Math.max(-clampLim, Math.min(clampLim, flask.wy + Math.sin(ang) * rad));
+            this.spawnAcidFlask(flask.wx, flask.wy, tx, ty, 5, 0.2, vfx, true, flask.ownerId);
+          }
+        }
+
+        const shakeMag = flask.isSubDroplet ? 0.35 : 1.15 + flask.chargeLevel * 1.4;
+        const charge = flask.isSubDroplet ? 0 : flask.chargeLevel * 0.4;
+        this.acidFlasks.splice(i, 1);
+        onImpact(shakeMag, charge);
+      }
+    }
+
+    // 3c) Tick bubbling Acid Pools sitting on the floor
+    for (let i = this.acidPools.length - 1; i >= 0; i--) {
+      const pool = this.acidPools[i];
+      pool.life += dt;
+      if (pool.life >= pool.maxLife) {
+        this.acidPools.splice(i, 1);
+        continue;
+      }
+
+      if (Math.random() < dt * 7) {
+        const a = Math.random() * Math.PI * 2;
+        const r = Math.random() * pool.radiusW * 0.65;
+        const fPos = worldToScreen(pool.wx + Math.cos(a) * r, pool.wy + Math.sin(a) * r);
+        world.spawnDust(
+          fPos.sx,
+          fPos.sy - 2,
+          (Math.random() - 0.5) * 8,
+          -14 - Math.random() * 14,
+          Math.random() < 0.4 ? "#ccff78" : "#44db48",
+        );
+      }
+
+      if (pool.slowFactor !== undefined) {
+        for (const d of dummies) {
+          if (!ProjectileManager.canHit(pool.ownerId, d)) continue;
+          if (
+            Math.hypot(d.wx - pool.wx, d.wy - pool.wy) <= pool.radiusW + d.radius * 0.5 &&
+            !ProjectileManager.isBlockedByWall(pool.wx, pool.wy, d.wx, d.wy, walls, 0.05)
+          ) {
+            d.applySlow?.(0.42, pool.slowFactor);
+          }
+        }
+      }
+
+      pool.tickTimer -= dt;
+      if (pool.tickTimer <= 0) {
+        pool.tickTimer = 0.38;
+        for (const d of dummies) {
+          if (!ProjectileManager.canHit(pool.ownerId, d)) continue;
+          if (
+            Math.hypot(d.wx - pool.wx, d.wy - pool.wy) <= pool.radiusW + d.radius * 0.5 &&
+            !ProjectileManager.isBlockedByWall(pool.wx, pool.wy, d.wx, d.wy, walls, 0.05)
+          ) {
+            d.takeDamage(pool.tickDamage, 0, 0, false, "poison");
+          }
+        }
+      }
+    }
+
+    // 3d) Tick lingering Miasma Gas Clouds
+    for (let i = this.miasmaZones.length - 1; i >= 0; i--) {
+      const zone = this.miasmaZones[i];
+      zone.life += dt;
+      if (zone.life >= zone.maxLife) {
+        this.miasmaZones.splice(i, 1);
+        continue;
+      }
+
+      if (Math.random() < dt * 8) {
+        const a = Math.random() * Math.PI * 2;
+        const r = Math.random() * zone.radiusW * 0.78;
+        const fPos = worldToScreen(zone.wx + Math.cos(a) * r, zone.wy + Math.sin(a) * r);
+        world.spawnDust(
+          fPos.sx,
+          fPos.sy - 4 - Math.random() * 8,
+          (Math.random() - 0.5) * 10,
+          -12 - Math.random() * 14,
+          Math.random() < 0.4 ? "#b8ffe6" : "#35d48a",
+        );
+      }
+
+      zone.tickTimer -= dt;
+      if (zone.tickTimer <= 0) {
+        zone.tickTimer = 0.42;
+        for (const d of dummies) {
+          if (!ProjectileManager.canHit(zone.ownerId, d)) continue;
+          if (
+            Math.hypot(d.wx - zone.wx, d.wy - zone.wy) <= zone.radiusW + d.radius * 0.5 &&
+            !ProjectileManager.isBlockedByWall(zone.wx, zone.wy, d.wx, d.wy, walls, 0.05)
+          ) {
+            d.takeDamage(zone.tickDamage, 0, 0, false, "poison");
           }
         }
       }
@@ -1445,7 +2170,7 @@ export class ProjectileManager {
 
       const sPos = worldToScreen(strike.wx, strike.wy);
       for (const d of dummies) {
-        if (!d.isAlive) continue;
+        if (!ProjectileManager.canHit(strike.ownerId, d)) continue;
         if (
           Math.hypot(d.wx - strike.wx, d.wy - strike.wy) <= d.radius + strike.radiusW &&
           !ProjectileManager.isBlockedByWall(strike.wx, strike.wy, d.wx, d.wy, walls, 0.05)
@@ -1462,6 +2187,7 @@ export class ProjectileManager {
       for (let j = this.orbs.length - 1; j >= 0; j--) {
         const orb = this.orbs[j];
         if (
+          orb.ownerId !== strike.ownerId ||
           orb.shrinking ||
           orb.life >= orb.maxLife ||
           orb.chargeLevel < 0.85 ||
@@ -1478,6 +2204,7 @@ export class ProjectileManager {
         vfx.spawnStormDetonation(oPos.sx, oPos.sy, 64, 1.5, orb.zHeight, oPos.sy + 2, walls);
         vfx.spawnElectricZone(oPos.sx, oPos.sy, 51, 4.5, oPos.sy, walls);
         this.electricZones.push({
+          ownerId: strike.ownerId,
           wx: orb.wx,
           wy: orb.wy,
           radiusW: 2.25,
@@ -1488,7 +2215,7 @@ export class ProjectileManager {
         });
 
         for (const d of dummies) {
-          if (!d.isAlive) continue;
+          if (!ProjectileManager.canHit(strike.ownerId, d)) continue;
           if (
             Math.hypot(d.wx - orb.wx, d.wy - orb.wy) <= 2.85 + d.radius &&
             !ProjectileManager.isBlockedByWall(orb.wx, orb.wy, d.wx, d.wy, walls, 0.05)
@@ -1527,7 +2254,7 @@ export class ProjectileManager {
         zone.tickTimer = 0.28;
         const zPos = worldToScreen(zone.wx, zone.wy);
         for (const d of dummies) {
-          if (!d.isAlive) continue;
+          if (!ProjectileManager.canHit(zone.ownerId, d)) continue;
           if (
             Math.hypot(d.wx - zone.wx, d.wy - zone.wy) <= zone.radiusW + d.radius &&
             !ProjectileManager.isBlockedByWall(zone.wx, zone.wy, d.wx, d.wy, walls, 0.05)
@@ -1632,11 +2359,11 @@ export class ProjectileManager {
       vfx.setSortY(orb.fx, orbPos.sy);
       orb.dragTouched = false;
 
-      const zappedDummies: StrawDummy[] = [];
+      const zappedDummies: DamageableTarget[] = [];
       const zapTargets: stormOrb.OrbZapTarget[] = [];
       if (orb.scale >= 0.25) {
         for (const d of dummies) {
-          if (!d.isAlive) continue;
+          if (!ProjectileManager.canHit(orb.ownerId, d) || d.isCloakedTarget) continue;
           if (
             Math.hypot(d.wx - orb.wx, d.wy - orb.wy) <= orb.zapRadiusW + d.radius &&
             !ProjectileManager.isBlockedByWall(orb.wx, orb.wy, d.wx, d.wy, walls, 0.05)
@@ -1674,7 +2401,7 @@ export class ProjectileManager {
       const q = this.delayedCards[i];
       q.delay -= dt;
       if (q.delay <= 0) {
-        this.launchArcanaCard(q.path, q.zHeight, q.damage, q.isHeavy, vfx);
+        this.launchArcanaCard(q.ownerId, q.path, q.zHeight, q.damage, q.isHeavy, vfx);
         this.delayedCards.splice(i, 1);
       }
     }
@@ -1731,10 +2458,10 @@ export class ProjectileManager {
       card.fx.options.angle = Math.atan2(card.uy * ISO_SQUASH, card.ux);
       vfx.setSortY(card.fx, pos.sy);
 
-      let hitDummy: StrawDummy | null = null;
+      let hitDummy: DamageableTarget | null = null;
       if (!hitWall) {
         for (const d of dummies) {
-          if (!d.isAlive) continue;
+          if (!ProjectileManager.canHit(card.ownerId, d)) continue;
           if (Math.hypot(card.wx - d.wx, card.wy - d.wy) <= d.radius + 0.34) {
             hitDummy = d;
             break;
@@ -1799,6 +2526,7 @@ export class ProjectileManager {
         const group = this.blades
           .filter(
             (b) =>
+              b.ownerId === ring.ownerId &&
               b.volleyId === ring.loopVolleyId &&
               (b.state === "planted_ground" || b.state === "planted_wall"),
           )
@@ -1868,7 +2596,7 @@ export class ProjectileManager {
         }
         const curSpd = Math.hypot(ring.vfx, ring.vfy) || 1;
         for (const d of dummies) {
-          if (!d.isAlive || ring.loopDummyTimers.has(d)) continue;
+          if (!ProjectileManager.canHit(ring.ownerId, d) || ring.loopDummyTimers.has(d)) continue;
           if (
             ProjectileManager.pointSegDist(d.wx, d.wy, prevWx, prevWy, ring.wx, ring.wy) <=
               d.radius + 0.42 &&
@@ -1969,7 +2697,7 @@ export class ProjectileManager {
       if (!shattered) {
         const curPos = worldToScreen(ring.wx, ring.wy);
         for (const d of dummies) {
-          if (!d.isAlive) continue;
+          if (!ProjectileManager.canHit(ring.ownerId, d)) continue;
           if (d === ring.lastHitDummy && ring.dummyGraceTimer > 0) continue;
           if (Math.hypot(ring.wx - d.wx, ring.wy - d.wy) <= d.radius + 0.36) {
             const dPos = worldToScreen(d.wx, d.wy);
@@ -2024,6 +2752,7 @@ export class ProjectileManager {
       if (!shattered && ring.chargeLevel >= 0.85) {
         for (const b of this.blades) {
           if (
+            b.ownerId !== ring.ownerId ||
             (b.state !== "planted_ground" && b.state !== "planted_wall") ||
             b.chargeLevel < 0.85
           ) {
@@ -2035,6 +2764,7 @@ export class ProjectileManager {
           const group = this.blades
             .filter(
               (cand) =>
+                cand.ownerId === ring.ownerId &&
                 cand.volleyId === b.volleyId &&
                 (cand.state === "planted_ground" || cand.state === "planted_wall"),
             )
@@ -2166,7 +2896,7 @@ export class ProjectileManager {
           const ux = b.vfx / curLen;
           const uy = b.vfy / curLen;
           for (const d of dummies) {
-            if (!d.isAlive || b.hitDummies.has(d)) continue;
+            if (!ProjectileManager.canHit(b.ownerId, d) || b.hitDummies.has(d)) continue;
             if (Math.hypot(b.wx - d.wx, b.wy - d.wy) <= d.radius + 0.36) {
               b.hitDummies.add(d);
               d.takeDamage(b.outboundDamage, ux, uy, false, "arcane");
@@ -2220,8 +2950,9 @@ export class ProjectileManager {
           this.blades.splice(i, 1);
         }
       } else if (b.state === "recall") {
-        // Blazing recall return back to the wizard's current position
+        // Blazing recall return back to the owner's current position
         b.wallGraceTimer = Math.max(0, b.wallGraceTimer - dt);
+        const wizardPos = casterPositions?.get(b.ownerId);
         const targetPos = wizardPos ?? { wx: b.wx, wy: b.wy, sx: worldToScreen(b.wx, b.wy).sx, sy: worldToScreen(b.wx, b.wy).sy };
         const curPos = worldToScreen(b.wx, b.wy);
         const dfx = targetPos.sx - curPos.sx;
@@ -2262,7 +2993,7 @@ export class ProjectileManager {
         }
 
         for (const d of dummies) {
-          if (!d.isAlive || b.hitDummies.has(d)) continue;
+          if (!ProjectileManager.canHit(b.ownerId, d) || b.hitDummies.has(d)) continue;
           if (Math.hypot(b.wx - d.wx, b.wy - d.wy) <= d.radius + 0.4) {
             b.hitDummies.add(d);
             d.takeDamage(b.recallDamage, ux, uy, true, "arcane");
@@ -2298,6 +3029,7 @@ export class ProjectileManager {
         vfx.setSortY(b.fx, pos.sy);
       } else if (b.state === "orbit") {
         b.orbitTimer -= dt;
+        const wizardPos = casterPositions?.get(b.ownerId);
         if (!wizardPos) {
           const pos = worldToScreen(b.wx, b.wy);
           spawnBladeSparks(pos.sx, pos.sy, b.zHeight, 6, true);
@@ -2343,7 +3075,7 @@ export class ProjectileManager {
         const ux = tanX / tanLen;
         const uy = tanY / tanLen;
         for (const d of dummies) {
-          if (!d.isAlive || b.orbitDamageTimers.has(d)) continue;
+          if (!ProjectileManager.canHit(b.ownerId, d) || b.orbitDamageTimers.has(d)) continue;
           if (
             Math.hypot(b.wx - d.wx, b.wy - d.wy) <= d.radius + 0.42 &&
             !ProjectileManager.isBlockedByWall(b.wx, b.wy, d.wx, d.wy, walls, 0.05)
@@ -2397,6 +3129,21 @@ export class ProjectileManager {
         vy: s.sy,
         radius: 7,
         strength: 0.65,
+      });
+    }
+
+    for (const flask of this.acidFlasks) {
+      if (flask.z > 24) continue;
+      const pos = worldToScreen(flask.wx, flask.wy);
+      const s = worldToScreen(flask.vwx, flask.vwy);
+      out.push({
+        sx: pos.sx,
+        sy: pos.sy - flask.z,
+        groundSy: pos.sy,
+        vx: s.sx,
+        vy: s.sy,
+        radius: 7,
+        strength: 0.6,
       });
     }
 
@@ -2476,13 +3223,17 @@ export class ProjectileManager {
     camY: number,
     scale: number,
     timeSec: number,
-    wizardPos?: { sx: number; sy: number },
+    casterPositions?: ReadonlyMap<string, { sx: number; sy: number }>,
     walls?: readonly StoneWall[],
+    localOwnerId?: string,
   ): void {
     if (
       this.fireballs.length === 0 &&
       this.twinFireballs.length === 0 &&
       this.lobs.length === 0 &&
+      this.acidFlasks.length === 0 &&
+      this.acidPools.length === 0 &&
+      this.miasmaZones.length === 0 &&
       this.electricZones.length === 0 &&
       this.orbs.length === 0 &&
       this.cards.length === 0 &&
@@ -2560,6 +3311,7 @@ export class ProjectileManager {
         const group = this.blades
           .filter(
             (b) =>
+              b.ownerId === ring.ownerId &&
               b.volleyId === ring.loopVolleyId &&
               (b.state === "planted_ground" || b.state === "planted_wall"),
           )
@@ -2608,9 +3360,8 @@ export class ProjectileManager {
       ctx.restore();
     }
 
-    // Recall Blade floor glow & live spirit tether lines back to the wizard
+    // Recall Blade floor glow & live spirit tether lines back to the owning wizard
     if (this.blades.length > 0) {
-      const wizW = wizardPos ? screenToWorld(wizardPos.sx, wizardPos.sy) : null;
       for (const b of this.blades) {
         const bPos = worldToScreen(b.wx, b.wy);
         const bx = Math.round((bPos.sx - camX) * scale);
@@ -2634,7 +3385,14 @@ export class ProjectileManager {
         ctx.fill();
         ctx.restore();
 
-        if ((b.state === "planted_ground" || b.state === "planted_wall") && wizardPos && wizW) {
+        const wizardPos = casterPositions?.get(b.ownerId);
+        const wizW = wizardPos ? screenToWorld(wizardPos.sx, wizardPos.sy) : null;
+        if (
+          (!localOwnerId || b.ownerId === localOwnerId) &&
+          (b.state === "planted_ground" || b.state === "planted_wall") &&
+          wizardPos &&
+          wizW
+        ) {
           const blocked =
             walls && walls.length > 0
               ? ProjectileManager.isBlockedByWall(b.wx, b.wy, wizW.wx, wizW.wy, walls, 0.05)
@@ -2737,5 +3495,255 @@ export class ProjectileManager {
       ctx.fill();
       ctx.restore();
     }
+
+    // Crisp floor shadow & faint toxic green glow beneath arcing Acid Flasks
+    for (const flask of this.acidFlasks) {
+      const pos = worldToScreen(flask.wx, flask.wy);
+      const sx = Math.round((pos.sx - camX) * scale);
+      const sy = Math.round((pos.sy - camY) * scale);
+      const altScale = Math.max(0.45, 1 - flask.z / 95);
+      const baseR = (flask.isSubDroplet ? 3.0 : 5.0 + flask.chargeLevel * 1.8) * altScale * scale;
+
+      ctx.save();
+      ctx.translate(sx, sy);
+      ctx.scale(1, ISO_SQUASH);
+      ctx.fillStyle = `rgba(6, 12, 8, ${(0.42 * altScale).toFixed(3)})`;
+      ctx.beginPath();
+      ctx.arc(0, 0, baseR, 0, Math.PI * 2);
+      ctx.fill();
+
+      const gR = baseR * 1.85;
+      const grad = ctx.createRadialGradient(0, 0, 1, 0, 0, gR);
+      grad.addColorStop(0, `rgba(98, 255, 76, ${(0.2 * altScale * flicker).toFixed(3)})`);
+      grad.addColorStop(1, "rgba(32, 184, 58, 0)");
+      ctx.fillStyle = grad;
+      ctx.beginPath();
+      ctx.arc(0, 0, gR, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+
+    // Unified seamless liquid acid layer (O(N), batched paths, zero per-frame gradients/raycasts)
+    if (this.acidPools.length > 0) {
+      this.renderUnifiedAcidLayer(ctx, camX, camY, scale, timeSec, walls);
+    }
+
+    // Toxic emerald floor tint beneath billowing Miasma Clouds
+    for (const zone of this.miasmaZones) {
+      const lifeFrac = zone.life / zone.maxLife;
+      const fade = lifeFrac > 0.75 ? Math.max(0, (1 - lifeFrac) / 0.25) : 1;
+      const pos = worldToScreen(zone.wx, zone.wy);
+      const sx = Math.round((pos.sx - camX) * scale);
+      const sy = Math.round((pos.sy - camY) * scale);
+      const glowR = zone.radiusW * 22.6 * scale;
+
+      ctx.save();
+      ctx.translate(sx, sy);
+      ctx.scale(1, ISO_SQUASH);
+      const grad = ctx.createRadialGradient(0, 0, 3 * scale, 0, 0, glowR);
+      grad.addColorStop(0, `rgba(62, 232, 148, ${(0.16 * flicker * fade).toFixed(3)})`);
+      grad.addColorStop(1, "rgba(18, 112, 68, 0)");
+      ctx.fillStyle = grad;
+      ctx.beginPath();
+      ctx.arc(0, 0, glowR, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+  }
+
+  private renderUnifiedAcidLayer(
+    ctx: CanvasRenderingContext2D,
+    camX: number,
+    camY: number,
+    scale: number,
+    timeSec: number,
+    walls?: readonly StoneWall[],
+  ): void {
+    const artW = Math.max(1, Math.ceil(ctx.canvas.width / scale));
+    const artH = Math.max(1, Math.ceil(ctx.canvas.height / scale));
+    if (!this.acidLayerCanvas) {
+      this.acidLayerCanvas = document.createElement("canvas");
+      this.acidLayerCtx = this.acidLayerCanvas.getContext("2d");
+    }
+    const lctx = this.acidLayerCtx;
+    if (!lctx) return;
+
+    if (this.acidLayerCanvas.width !== artW || this.acidLayerCanvas.height !== artH) {
+      this.acidLayerCanvas.width = artW;
+      this.acidLayerCanvas.height = artH;
+    }
+
+    lctx.setTransform(1, 0, 0, 1, 0, 0);
+    lctx.clearRect(0, 0, artW, artH);
+
+    interface PoolNode {
+      pool: AcidPool;
+      sx: number;
+      uvy: number;
+      r: number;
+    }
+
+    const nodes: PoolNode[] = [];
+    const nodeById = new Map<number, PoolNode>();
+    for (const pool of this.acidPools) {
+      const grow = Math.min(1, pool.life / 0.12);
+      const fade =
+        pool.life > pool.maxLife - 0.75
+          ? Math.max(0, (pool.maxLife - pool.life) / 0.75)
+          : 1;
+      const wobble = 1 + 0.045 * Math.sin(timeSec * 3.8 + pool.seed);
+      const r = pool.radiusW * 22.6 * grow * fade * wobble;
+      if (r <= 1.2) continue;
+      const pos = worldToScreen(pool.wx, pool.wy);
+      const node: PoolNode = {
+        pool,
+        sx: pos.sx - camX,
+        uvy: (pos.sy - camY) / ISO_SQUASH,
+        r,
+      };
+      nodes.push(node);
+      nodeById.set(pool.id, node);
+    }
+    if (nodes.length === 0) return;
+
+    interface PoolBridge {
+      ax: number;
+      ay: number;
+      bx: number;
+      by: number;
+    }
+    const bridges: PoolBridge[] = [];
+    let avgBridgeR = 0;
+    for (const a of nodes) {
+      for (const linkId of a.pool.links) {
+        const b = nodeById.get(linkId);
+        if (!b) continue;
+        bridges.push({ ax: a.sx, ay: a.uvy, bx: b.sx, by: b.uvy });
+        avgBridgeR += Math.min(a.r, b.r) * 0.92;
+      }
+    }
+    if (bridges.length > 0) {
+      avgBridgeR /= bridges.length;
+    }
+
+    const drawPass = (color: string, extraR: number, rScale: number): void => {
+      lctx.fillStyle = color;
+      lctx.beginPath();
+      for (const n of nodes) {
+        const rr = n.r * rScale + extraR;
+        if (rr <= 0.4) continue;
+        lctx.moveTo(n.sx + rr, n.uvy);
+        lctx.arc(n.sx, n.uvy, rr, 0, Math.PI * 2);
+      }
+      lctx.fill();
+
+      if (bridges.length > 0) {
+        const brR = avgBridgeR * rScale + extraR;
+        if (brR > 0.4) {
+          lctx.strokeStyle = color;
+          lctx.lineCap = "round";
+          lctx.lineWidth = brR * 2;
+          lctx.beginPath();
+          for (const br of bridges) {
+            lctx.moveTo(br.ax, br.ay);
+            lctx.lineTo(br.bx, br.by);
+          }
+          lctx.stroke();
+        }
+      }
+    };
+
+    lctx.save();
+    lctx.scale(1, ISO_SQUASH);
+    const glowPulse = 0.88 + 0.12 * Math.sin(timeSec * 6.5);
+    drawPass(`rgba(52, 235, 62, ${(0.14 * glowPulse).toFixed(3)})`, 7.5, 1.0);
+    drawPass(`rgba(128, 255, 78, ${(0.28 * glowPulse).toFixed(3)})`, 3.2, 1.0);
+    drawPass("#0c3816", 1.3, 1.0);
+    drawPass("#1b8c34", 0, 1.0);
+    drawPass("#4ef046", 0, 0.72);
+    drawPass("#9eff5e", 0, 0.42);
+    lctx.restore();
+
+    // Animated popping acid bubbles on the surface of the unified slick
+    for (const n of nodes) {
+      if (n.r < 4.5) continue;
+      const baseY = n.uvy * ISO_SQUASH;
+      for (let k = 0; k < 2; k++) {
+        const phase = timeSec * (1.7 + k * 0.4) + n.pool.seed + k * 2.3;
+        const cycle = phase - Math.floor(phase);
+        const ang = n.pool.seed * 1.9 + k * 2.7 + Math.floor(phase) * 2.1;
+        const dist = (0.18 + k * 0.24) * n.r * 0.6;
+        const bx = Math.round(n.sx + Math.cos(ang) * dist);
+        const by = Math.round(baseY + Math.sin(ang) * dist * ISO_SQUASH);
+        if (cycle < 0.76) {
+          const u = cycle / 0.76;
+          const br = 0.7 + u * 1.25;
+          lctx.fillStyle = "#105922";
+          lctx.beginPath();
+          lctx.arc(bx, by, br + 0.6, 0, Math.PI * 2);
+          lctx.fill();
+          lctx.fillStyle = u > 0.55 ? "#dcff8f" : "#9eff5e";
+          lctx.beginPath();
+          lctx.arc(bx, by, br, 0, Math.PI * 2);
+          lctx.fill();
+          lctx.fillStyle = "#ffffff";
+          lctx.fillRect(Math.round(bx - br * 0.4), Math.round(by - br * 0.4), 1, 1);
+        } else {
+          // Tiny popping burst ring
+          const popU = (cycle - 0.76) / 0.24;
+          lctx.strokeStyle = `rgba(218, 255, 140, ${(1 - popU).toFixed(2)})`;
+          lctx.lineWidth = 1;
+          lctx.beginPath();
+          lctx.arc(bx, by, 1.8 + popU * 1.8, 0, Math.PI * 2);
+          lctx.stroke();
+        }
+      }
+    }
+
+    // Clip seamlessly around solid stone wall bases
+    if (walls && walls.length > 0) {
+      lctx.save();
+      lctx.globalCompositeOperation = "destination-out";
+      lctx.fillStyle = "#000000";
+      for (const w of walls) {
+        const c0 = worldToScreen(w.minWx, w.minWy);
+        const c1 = worldToScreen(w.maxWx, w.minWy);
+        const c2 = worldToScreen(w.maxWx, w.maxWy);
+        const c3 = worldToScreen(w.minWx, w.maxWy);
+        lctx.beginPath();
+        lctx.moveTo(c0.sx - camX, c0.sy - camY);
+        lctx.lineTo(c1.sx - camX, c1.sy - camY);
+        lctx.lineTo(c2.sx - camX, c2.sy - camY);
+        lctx.lineTo(c3.sx - camX, c3.sy - camY);
+        lctx.closePath();
+        lctx.fill();
+      }
+      lctx.restore();
+    }
+
+    // Rising toxic green gas wisps drifting above the acid slick
+    for (const n of nodes) {
+      if (n.r < 4.5) continue;
+      const baseY = n.uvy * ISO_SQUASH;
+      const gPhase = timeSec * 0.95 + n.pool.seed * 0.6;
+      const gCycle = gPhase - Math.floor(gPhase);
+      const ang = n.pool.seed * 2.3 + Math.floor(gPhase) * 1.7;
+      const dist = 0.35 * n.r * 0.55;
+      const gx = n.sx + Math.cos(ang) * dist + Math.sin(timeSec * 3.2 + n.pool.seed) * 1.4;
+      const gy = baseY + Math.sin(ang) * dist * ISO_SQUASH - 1.5 - gCycle * 10.5;
+      const gr = 1.6 + gCycle * 2.2;
+      const alpha = Math.sin(gCycle * Math.PI) * 0.32;
+      if (alpha <= 0.02) continue;
+      lctx.fillStyle = `rgba(116, 255, 138, ${alpha.toFixed(3)})`;
+      lctx.beginPath();
+      lctx.arc(gx, gy, gr, 0, Math.PI * 2);
+      lctx.fill();
+    }
+
+    ctx.save();
+    ctx.imageSmoothingEnabled = false;
+    ctx.globalAlpha = 0.88;
+    ctx.drawImage(this.acidLayerCanvas, 0, 0, artW, artH, 0, 0, artW * scale, artH * scale);
+    ctx.restore();
   }
 }
