@@ -91,6 +91,7 @@ interface HandState {
   pourTimer: number;
   pourLastWx: number;
   pourLastWy: number;
+  activeTornadoId: number | null;
   sparkFx: PixelFxInstance | null;
   curveRawPoints: Array<{ sx: number; sy: number }>;
   curveLocked: boolean;
@@ -155,6 +156,7 @@ function createHandState(initialSpell: SpellId): HandState {
     pourTimer: 0,
     pourLastWx: 0,
     pourLastWy: 0,
+    activeTornadoId: null,
     sparkFx: null,
     curveRawPoints: [],
     curveLocked: false,
@@ -524,6 +526,7 @@ export class Wizard implements DamageableTarget {
     hand.beamTimer = 0;
     hand.beamDamageTimer = 0;
     hand.grabbedOrbId = null;
+    hand.activeTornadoId = null;
     hand.chargeLevel = 0;
     hand.poseTimer = 0;
     hand.ringSpinPending = false;
@@ -573,6 +576,13 @@ export class Wizard implements DamageableTarget {
   applySlow(duration: number, factor: number): void {
     this.slowTimer = Math.max(this.slowTimer, duration);
     this.slowFactor = Math.min(this.slowFactor, factor);
+  }
+
+  applyKnockback(vx: number, vy: number): void {
+    if (!this.isRemote && this.blinkAnimTime <= 0 && this.timeRewindAnimTime <= 0) {
+      this.vx += vx;
+      this.vy += vy;
+    }
   }
 
   private updateCombatStatus(dt: number, world: IsoWorld): void {
@@ -1287,6 +1297,7 @@ export class Wizard implements DamageableTarget {
       dummies,
       walls,
       onShake,
+      smoke,
     );
     this.updateHand(
       dt,
@@ -1303,6 +1314,7 @@ export class Wizard implements DamageableTarget {
       dummies,
       walls,
       onShake,
+      smoke,
     );
 
     if (
@@ -1430,6 +1442,7 @@ export class Wizard implements DamageableTarget {
     hand.beamDamageTimer = 0;
     hand.pourTimer = 0;
     hand.grabbedOrbId = null;
+    hand.activeTornadoId = null;
     hand.chargeLevel = 0;
     hand.poseTimer = 0;
     hand.ringSpinPending = false;
@@ -1789,6 +1802,120 @@ export class Wizard implements DamageableTarget {
     });
   }
 
+  private executeWindWave(
+    startWx: number,
+    startWy: number,
+    startSx: number,
+    startSy: number,
+    groundSy: number,
+    zHeight: number,
+    dirFx: number,
+    dirFy: number,
+    chargeLevel: number,
+    world: IsoWorld,
+    vfx: VfxManager,
+    projectiles: ProjectileManager,
+    targets: readonly DamageableTarget[],
+    walls: readonly StoneWall[],
+    smoke?: SmokeManager,
+    isPull = false,
+  ): void {
+    const c = Math.max(0, Math.min(1, chargeLevel));
+    const power = 0.8 + c * 0.6;
+    const rangePx = 112 + c * 56;
+    const startHalfW = 14;
+    const endHalfW = 42 + c * 18;
+    const forceVel = isPull ? 440 + c * 320 : 480 + c * 340;
+
+    vfx.spawnWindGust(
+      startSx,
+      startSy,
+      startSx,
+      groundSy,
+      dirFx,
+      dirFy,
+      zHeight,
+      power,
+      Math.max(groundSy, this.sy + 1),
+      walls,
+      isPull,
+    );
+
+    for (let k = 0; k < 14; k++) {
+      const spread = (Math.random() - 0.5) * 0.9;
+      const ca = Math.cos(spread);
+      const sa = Math.sin(spread);
+      const ux = dirFx * ca - dirFy * sa;
+      const uy = dirFx * sa + dirFy * ca;
+      const spd = 85 + Math.random() * 95;
+      const spawnDist = isPull ? 26 + Math.random() * 54 : 0;
+      const dirSign = isPull ? -1 : 1;
+      world.spawnDust(
+        startSx + ux * spawnDist + (Math.random() - 0.5) * 6,
+        startSy + uy * spawnDist * ISO_SQUASH + (Math.random() - 0.5) * 4,
+        ux * spd * dirSign,
+        uy * spd * ISO_SQUASH * dirSign - 6 - Math.random() * 8,
+        k % 3 === 0 ? "#ffffff" : k % 2 === 0 ? "#b8fff8" : "#5ee8dc",
+      );
+    }
+
+    smoke?.disperseCone(
+      this.sx,
+      this.sy,
+      dirFx,
+      dirFy,
+      rangePx,
+      startHalfW,
+      endHalfW,
+      240 + c * 140,
+      walls,
+      isPull,
+    );
+    projectiles.disperseMiasmaInCone(
+      startWx,
+      startWy,
+      this.sx,
+      this.sy,
+      dirFx,
+      dirFy,
+      rangePx,
+      startHalfW,
+      endHalfW,
+      walls,
+      world,
+      isPull,
+    );
+
+    for (const d of targets) {
+      if (!d.isAlive || d.ownerId === this.playerId) continue;
+      const dxF = d.sx - this.sx;
+      const dyF = (d.sy - this.sy) / ISO_SQUASH;
+      const proj = dxF * dirFx + dyF * dirFy;
+      const perp = Math.abs(dxF * -dirFy + dyF * dirFx);
+      if (proj < -6 || proj > rangePx) continue;
+      const clampedProj = Math.max(0, proj);
+      const maxHalfW = startHalfW + (clampedProj / rangePx) * (endHalfW - startHalfW);
+      if (perp > maxHalfW + d.radius * 18) continue;
+      if (this.isOccludedByWall(startWx, startWy, d.wx, d.wy, walls, 0.05)) continue;
+
+      if (isPull) {
+        const dist = Math.hypot(dxF, dyF);
+        if (dist < 4) continue;
+        // Pull directly toward caster; ease off at point-blank range to avoid overshooting behind caster
+        const closeDamp = Math.min(1, dist / 28);
+        const k = Math.max(0.55, 0.65 + 0.35 * (clampedProj / rangePx)) * closeDamp;
+        d.applyKnockback?.((-dxF / dist) * forceVel * k, (-dyF / dist) * forceVel * k);
+      } else {
+        const k = Math.max(0.45, 1 - 0.45 * (clampedProj / rangePx));
+        const sideOff = dxF * -dirFy + dyF * dirFx;
+        const fanX = dirFx + -dirFy * (sideOff * 0.005);
+        const fanY = dirFy + dirFx * (sideOff * 0.005);
+        const flen = Math.hypot(fanX, fanY) || 1;
+        d.applyKnockback?.((fanX / flen) * forceVel * k, (fanY / flen) * forceVel * k);
+      }
+    }
+  }
+
   private releaseHandSpell(
     side: HandSide,
     hand: HandState,
@@ -1798,7 +1925,10 @@ export class Wizard implements DamageableTarget {
     world: IsoWorld,
     vfx: VfxManager,
     projectiles: ProjectileManager,
+    dummies: readonly DamageableTarget[],
+    walls: readonly StoneWall[],
     onShake: (mag: number) => void,
+    smoke?: SmokeManager,
   ): void {
     const def = SPELLS[hand.spell];
     const mode = this.getHandMode(side);
@@ -1902,6 +2032,36 @@ export class Wizard implements DamageableTarget {
         hand.moltenThrowTimer = this.moltenThrowDuration;
         hand.moltenThrowFromCharge = wasOverhandCharging;
       }
+    } else if (hand.spell === "wind" && (mode?.id === "wind_push" || mode?.id === "wind_pull")) {
+      const isPull = mode.id === "wind_pull";
+      this.executeWindWave(
+        tip.wx,
+        tip.wy,
+        tip.screenSx,
+        tip.screenSy,
+        tip.groundSy,
+        tip.zHeight,
+        dirFx,
+        dirFy,
+        charge,
+        world,
+        vfx,
+        projectiles,
+        dummies,
+        walls,
+        smoke,
+        isPull,
+      );
+      this.onAction?.({
+        kind: isPull ? "wind_pull" : "wind_push",
+        side,
+        startWx: tip.wx,
+        startWy: tip.wy,
+        dirFx,
+        dirFy,
+        zHeight: tip.zHeight,
+        chargeLevel: charge,
+      });
     } else {
       projectiles.spawnFireball(
         tip.wx,
@@ -1951,6 +2111,7 @@ export class Wizard implements DamageableTarget {
     dummies: readonly DamageableTarget[],
     walls: readonly StoneWall[],
     onShake: (mag: number) => void,
+    smoke?: SmokeManager,
   ): void {
     if (hand.cooldown > 0) {
       hand.cooldown = Math.max(0, hand.cooldown - dt);
@@ -2408,6 +2569,24 @@ export class Wizard implements DamageableTarget {
             isDualFlame ? (closeness >= 0.5 ? 9 : 6) : closeness >= 0.55 ? 6 : 4,
           );
         }
+        projectiles.igniteMiasmaInCone(
+          tip.wx,
+          tip.wy,
+          this.sx,
+          this.sy,
+          dirFx,
+          dirFy,
+          coneRange,
+          isDualFlame ? 13 : 10,
+          isDualFlame ? 47 : 36,
+          this.playerId,
+          world,
+          vfx,
+          smoke,
+          dummies,
+          walls,
+          onShake,
+        );
       };
 
       const computeFlameSortY = (tipGroundSy: number, dirFy: number): number => {
@@ -2503,6 +2682,87 @@ export class Wizard implements DamageableTarget {
           hand.flameFx.options.boosted = isDualFlame;
           dealFlameConeDamage(tip, dirFx, dirFy);
           onShake(isDualFlame ? 0.78 : 0.55);
+        }
+      }
+      return;
+    }
+
+    if (hand.spell === "wind" && mode?.id === "wind_tornado") {
+      const tornadoMinCost = 22;
+      const tornadoDrainRate = 20;
+      const tornadoCooldown = 0.35;
+      const tornadoRegenDelay = 0.48;
+      const tornadoFollow = 0.16;
+
+      if (hand.isChanneling && hand.activeTornadoId !== null) {
+        const aimW = screenToWorld(mouseWorldSx, mouseWorldSy);
+        const stillAlive =
+          held &&
+          hand.capacity > 0 &&
+          projectiles.steerTornado(hand.activeTornadoId, aimW.wx, aimW.wy, this.playerId);
+
+        if (stillAlive) {
+          hand.capacity = Math.max(0, hand.capacity - tornadoDrainRate * dt);
+          hand.poseTimer = Math.max(hand.poseTimer, 0.08);
+          hand.regenDelayTimer = tornadoRegenDelay;
+        } else {
+          projectiles.releaseTornado(hand.activeTornadoId, this.playerId);
+          this.onAction?.({ kind: "tornado_release", tornadoId: hand.activeTornadoId });
+          hand.activeTornadoId = null;
+          hand.isChanneling = false;
+          hand.cooldown = tornadoCooldown;
+          hand.regenDelayTimer = tornadoRegenDelay;
+          hand.poseTimer = tornadoFollow;
+        }
+      } else {
+        if (hand.regenDelayTimer > 0) {
+          hand.regenDelayTimer = Math.max(0, hand.regenDelayTimer - dt);
+        } else if (hand.capacity < def.maxCapacity) {
+          hand.capacity = Math.min(def.maxCapacity, hand.capacity + def.regenRate * dt);
+        }
+
+        const wantsCast = held || tapped;
+        if (
+          wantsCast &&
+          hand.cooldown <= 0 &&
+          hand.capacity >= tornadoMinCost &&
+          this.blinkAnimTime <= 0
+        ) {
+          hand.capacity = Math.max(0, hand.capacity - tornadoMinCost);
+          const tip = this.getHandTip(side);
+          const dirFx = -Math.sin(this.turn);
+          const dirFy = Math.cos(this.turn);
+          const tornadoId = projectiles.spawnTornado(
+            tip.wx,
+            tip.wy,
+            dirFx,
+            dirFy,
+            vfx,
+            this.playerId,
+          );
+          this.onAction?.({
+            kind: "tornado_spawn",
+            side,
+            tornadoId,
+            startWx: tip.wx,
+            startWy: tip.wy,
+            dirFx,
+            dirFy,
+          });
+          if (held) {
+            hand.activeTornadoId = tornadoId;
+            hand.isChanneling = true;
+            hand.poseTimer = 0.1;
+          } else {
+            projectiles.releaseTornado(tornadoId, this.playerId);
+            this.onAction?.({ kind: "tornado_release", tornadoId });
+            hand.activeTornadoId = null;
+            hand.isChanneling = false;
+            hand.cooldown = tornadoCooldown;
+            hand.regenDelayTimer = tornadoRegenDelay;
+            hand.poseTimer = tornadoFollow;
+          }
+          onShake(0.45);
         }
       }
       return;
@@ -3192,7 +3452,10 @@ export class Wizard implements DamageableTarget {
           world,
           vfx,
           projectiles,
+          dummies,
+          walls,
           onShake,
+          smoke,
         );
       }
     } else {
@@ -3219,7 +3482,10 @@ export class Wizard implements DamageableTarget {
             world,
             vfx,
             projectiles,
+            dummies,
+            walls,
             onShake,
+            smoke,
           );
         } else {
           hand.isCharging = true;
@@ -3242,7 +3508,11 @@ export class Wizard implements DamageableTarget {
                     tip.screenSy,
                     0.85,
                     tip.groundSy,
-                    hand.spell === "venom" ? "venom" : "fire",
+                    hand.spell === "venom"
+                      ? "venom"
+                      : hand.spell === "wind"
+                        ? "wind"
+                        : "fire",
                   );
         }
       }
@@ -4357,6 +4627,8 @@ export class Wizard implements DamageableTarget {
     vfx: VfxManager,
     projectiles: ProjectileManager,
     walls: readonly StoneWall[],
+    targets: readonly DamageableTarget[] = [],
+    smoke?: SmokeManager,
   ): void {
     switch (action.kind) {
       case "loadout":
@@ -4446,6 +4718,55 @@ export class Wizard implements DamageableTarget {
           vfx,
           walls,
           this.playerId,
+        );
+        break;
+      }
+      case "tornado_spawn": {
+        const hand = action.side === "left" ? this.leftHand : this.rightHand;
+        hand.poseTimer = Math.max(hand.poseTimer, 0.2);
+        hand.activeTornadoId = projectiles.spawnTornado(
+          action.startWx,
+          action.startWy,
+          action.dirFx,
+          action.dirFy,
+          vfx,
+          this.playerId,
+          action.tornadoId,
+        );
+        break;
+      }
+      case "tornado_release": {
+        projectiles.releaseTornado(action.tornadoId, this.playerId);
+        if (this.leftHand.activeTornadoId === action.tornadoId) {
+          this.leftHand.activeTornadoId = null;
+        }
+        if (this.rightHand.activeTornadoId === action.tornadoId) {
+          this.rightHand.activeTornadoId = null;
+        }
+        break;
+      }
+      case "wind_push":
+      case "wind_pull": {
+        const hand = action.side === "left" ? this.leftHand : this.rightHand;
+        hand.poseTimer = Math.max(hand.poseTimer, 0.24);
+        const startPos = worldToScreen(action.startWx, action.startWy);
+        this.executeWindWave(
+          action.startWx,
+          action.startWy,
+          startPos.sx,
+          startPos.sy - action.zHeight,
+          startPos.sy,
+          action.zHeight,
+          action.dirFx,
+          action.dirFy,
+          action.chargeLevel,
+          world,
+          vfx,
+          projectiles,
+          targets,
+          walls,
+          smoke,
+          action.kind === "wind_pull",
         );
         break;
       }
@@ -4642,6 +4963,7 @@ export class Wizard implements DamageableTarget {
     projectiles: ProjectileManager,
     targets: readonly DamageableTarget[],
     walls: readonly StoneWall[],
+    smoke?: SmokeManager,
   ): void {
     if (hand.poseTimer > 0) {
       hand.poseTimer = Math.max(0, hand.poseTimer - dt);
@@ -4698,7 +5020,9 @@ export class Wizard implements DamageableTarget {
                 ? "arcane"
                 : netHand.spell === "venom"
                   ? "venom"
-                  : undefined;
+                  : netHand.spell === "wind"
+                    ? "wind"
+                    : undefined;
           hand.chargeFx = vfx.spawnHandCharge(
             chargeTip.screenSx,
             chargeTip.screenSy,
@@ -4790,6 +5114,24 @@ export class Wizard implements DamageableTarget {
           d.takeDamage(tickDmg, dirFx, dirFy, closeness >= 0.6, "fire");
           d.applyBurn(isDualFlame ? 3.6 : 2.8, isDualFlame ? 6 : 4);
         }
+        projectiles.igniteMiasmaInCone(
+          tip.wx,
+          tip.wy,
+          this.sx,
+          this.sy,
+          dirFx,
+          dirFy,
+          coneRange,
+          isDualFlame ? 13 : 10,
+          isDualFlame ? 47 : 36,
+          this.playerId,
+          world,
+          vfx,
+          smoke,
+          targets,
+          walls,
+          () => {},
+        );
       }
     } else if (hand.flameFx) {
       hand.flameFx.options.active = false;
@@ -4819,6 +5161,18 @@ export class Wizard implements DamageableTarget {
     } else if (hand.pourFx) {
       vfx.removeFx(hand.pourFx);
       hand.pourFx = null;
+    }
+
+    // Wind Tornado remote steering
+    const isTornadoSteer =
+      netHand.spell === "wind" &&
+      netHand.mode === "wind_tornado" &&
+      netHand.channelKind === "hold" &&
+      hand.activeTornadoId !== null;
+    if (isTornadoSteer && hand.activeTornadoId !== null) {
+      hand.isChanneling = true;
+      hand.poseTimer = Math.max(hand.poseTimer, 0.08);
+      projectiles.steerTornado(hand.activeTornadoId, snap.aimWx, snap.aimWy, this.playerId);
     }
 
     // Lightning Beam / Orb Grab
@@ -4915,7 +5269,7 @@ export class Wizard implements DamageableTarget {
       }
     }
 
-    if (!isFlamethrower && !isBeam && !isVenomPour) {
+    if (!isFlamethrower && !isBeam && !isVenomPour && !isTornadoSteer) {
       hand.isChanneling = false;
       hand.beamDamageTimer = 0;
     }
@@ -5193,6 +5547,7 @@ export class Wizard implements DamageableTarget {
       projectiles,
       targets,
       walls,
+      smoke,
     );
     this.updateRemoteHandVisuals(
       dt,
@@ -5205,6 +5560,7 @@ export class Wizard implements DamageableTarget {
       projectiles,
       targets,
       walls,
+      smoke,
     );
 
     const dualFlame =

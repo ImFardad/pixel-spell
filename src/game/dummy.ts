@@ -22,6 +22,7 @@ export interface DamageableTarget {
   ): void;
   applyBurn(duration: number, tickDamage: number): void;
   applySlow?(duration: number, factor: number): void;
+  applyKnockback?(vx: number, vy: number): void;
 }
 
 interface FloatingNumber {
@@ -166,6 +167,16 @@ export class StrawDummy implements DamageableTarget {
     if (!wasBurning) {
       this.burnTickTimer = 0.45;
     }
+  }
+
+  applyKnockback(vx: number, vy: number): void {
+    if (this.hp <= 0) return;
+    const len = Math.hypot(vx, vy) || 1;
+    const impulse = Math.min(26, len * 0.08);
+    this.wobbleVx += (vx / len) * impulse * 8.5;
+    this.wobbleVy += (vy / len) * impulse * 8.5;
+    this.hitFlashColor = "#b8fff8";
+    this.hitFlashTimer = Math.max(this.hitFlashTimer, 0.07);
   }
 
   update(dt: number, world: IsoWorld): void {

@@ -1,6 +1,6 @@
 import type { CrystalColor } from "../engine/stackRenderer";
 
-export type SpellId = "none" | "fireball" | "lightning" | "arcana" | "venom";
+export type SpellId = "none" | "fireball" | "lightning" | "arcana" | "venom" | "wind";
 export type SpellKind = "none" | "charge_projectile" | "beam_channel";
 export type SpellModeId =
   | "bolt"
@@ -14,7 +14,10 @@ export type SpellModeId =
   | "recall_blade"
   | "acid_flask"
   | "miasma_flask"
-  | "venom_pour";
+  | "venom_pour"
+  | "wind_push"
+  | "wind_tornado"
+  | "wind_pull";
 export type HandSide = "left" | "right";
 export type ShiftAbilityId = "none" | "blink" | "cloak" | "timeback" | "demon";
 
@@ -240,6 +243,47 @@ export const SPELLS: Record<SpellId, SpellDef> = {
     chargedCooldown: 0.48,
     followDuration: 0.26,
   },
+  wind: {
+    id: "wind",
+    kind: "charge_projectile",
+    label: "Wind",
+    crystalColor: {
+      outer: [72, 226, 214],
+      core: [232, 255, 252],
+    },
+    modes: [
+      { id: "wind_push", label: "Gale Push", shortLabel: "GALE" },
+      {
+        id: "wind_tornado",
+        label: "Cyclone",
+        shortLabel: "TORNADO",
+        crystalColor: {
+          outer: [108, 242, 232],
+          core: [242, 255, 254],
+        },
+      },
+      {
+        id: "wind_pull",
+        label: "Gale Pull",
+        shortLabel: "PULL",
+        crystalColor: {
+          outer: [92, 198, 245],
+          core: [228, 252, 255],
+        },
+      },
+    ],
+    maxCapacity: 100,
+    minCost: 22,
+    maxCost: 58,
+    chargeTime: 0.65,
+    drainRate: 0,
+    tapDuration: 0,
+    regenRate: 34,
+    regenDelay: 0.36,
+    tapCooldown: 0.24,
+    chargedCooldown: 0.44,
+    followDuration: 0.2,
+  },
 };
 
 export const SHIFT_ABILITIES: Record<ShiftAbilityId, ShiftAbilityDef> = {
@@ -298,6 +342,7 @@ export const SPELL_LIST: readonly SpellDef[] = [
   SPELLS.lightning,
   SPELLS.arcana,
   SPELLS.venom,
+  SPELLS.wind,
 ];
 export const SHIFT_ABILITY_LIST: readonly ShiftAbilityDef[] = [
   SHIFT_ABILITIES.none,

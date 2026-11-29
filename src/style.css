@@ -216,6 +216,22 @@ kbd {
   box-shadow: 0 0 8px rgba(106, 255, 89, 0.35);
 }
 
+.spell-pill.active[data-spell="wind"] {
+  background: #154e4e;
+  border-color: #6ef7eb;
+  color: #e8fffe;
+  box-shadow: 0 0 8px rgba(110, 247, 235, 0.4);
+}
+
+.cap-fill.wind {
+  background: linear-gradient(90deg, #2cb8b8, #bffff8);
+}
+
+.cap-fill.wind.charging {
+  background: linear-gradient(90deg, #6ef7eb, #ffffff);
+  box-shadow: 0 0 8px rgba(110, 247, 235, 0.78);
+}
+
 .cap-fill.venom {
   background: linear-gradient(90deg, #1b9e3e, #a8ff52);
 }

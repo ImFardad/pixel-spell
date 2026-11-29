@@ -252,6 +252,66 @@ export class SmokeManager {
     }
   }
 
+  disperseCone(
+    casterSx: number,
+    casterSy: number,
+    dirFx: number,
+    dirFy: number,
+    rangePx: number,
+    startHalfW: number,
+    endHalfW: number,
+    pushStrength: number,
+    walls: readonly StoneWall[] = [],
+    pullInward = false,
+  ): void {
+    for (const p of this.puffs) {
+      const dx = p.sx - casterSx;
+      const dy = (p.groundSy - casterSy) / ISO_SQUASH;
+      const proj = dx * dirFx + dy * dirFy;
+      if (proj < -6 || proj > rangePx) continue;
+      const clampedProj = Math.max(0, proj);
+      const maxHalfW = startHalfW + (clampedProj / rangePx) * (endHalfW - startHalfW);
+      const perp = Math.abs(dx * -dirFy + dy * dirFx);
+      if (perp > maxHalfW) continue;
+      if (p.z < WALL_HEIGHT + 4 && this.wallOccludes(casterSx, casterSy, p.sx, p.groundSy, walls, 0.04)) {
+        continue;
+      }
+      const k = Math.max(0.25, 1 - clampedProj / (rangePx * 1.1));
+      const dirSign = pullInward ? -1 : 1;
+      const fanX = dirFx * dirSign + (dx * -dirFy + dy * dirFx) * 0.008 * dirSign;
+      const fanY = dirFy * dirSign + (-dx * -dirFy - dy * dirFx) * 0.002 * dirSign;
+      const flen = Math.hypot(fanX, fanY) || 1;
+      p.vx += (fanX / flen) * pushStrength * k;
+      p.vy += (fanY / flen) * pushStrength * ISO_SQUASH * k;
+      p.vz += 16 * k;
+      // Accelerate smoke dissipation so wind clears the air rapidly
+      p.life = Math.max(p.life, p.maxLife * 0.62);
+      p.maxLife *= 0.82;
+    }
+  }
+
+  /** Pulls nearby smoke puffs inward & swirls them inside an active tornado funnel. */
+  swirlVortex(sx: number, groundSy: number, radius: number, dt: number): boolean {
+    let any = false;
+    for (const p of this.puffs) {
+      const dx = sx - p.sx;
+      const dy = (groundSy - p.groundSy) / ISO_SQUASH;
+      const dist = Math.hypot(dx, dy);
+      if (dist >= radius || dist < 0.01) continue;
+      any = true;
+      const ux = dx / dist;
+      const uy = dy / dist;
+      const pull = (dist > 14 ? 175 : 55) * dt;
+      const swirl = 190 * dt;
+      p.vx += (ux * pull - uy * swirl);
+      p.vy += (uy * pull + ux * swirl) * ISO_SQUASH;
+      p.vz += 18 * dt;
+      // Keep smoke alive slightly longer while trapped in tornado
+      p.life = Math.max(0, p.life - dt * 0.45);
+    }
+    return any;
+  }
+
   update(
     dt: number,
     interactors: readonly SmokeInteractor[],

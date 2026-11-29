@@ -399,7 +399,13 @@ async function bootstrap(): Promise<void> {
       onRemoteAction(playerId, action) {
         const entry = remotePlayers.get(playerId);
         if (!entry) return;
-        entry.wizard.applyRemoteAction(action, world, vfx, projectiles, walls);
+        const actionTargets: DamageableTarget[] = [
+          wizard,
+          ...dummies,
+          ...wizard.getDemons(),
+          ...Array.from(remotePlayers.values(), (e) => [e.wizard, ...e.wizard.getDemons()]).flat(),
+        ];
+        entry.wizard.applyRemoteAction(action, world, vfx, projectiles, walls, actionTargets, smoke);
         if (action.kind === "loadout") {
           syncWizardCrystals(entry.wizard, entry.rig);
           entry.loadoutKey = getSnapshotLoadoutKey(entry.snapshot);
@@ -522,7 +528,7 @@ async function bootstrap(): Promise<void> {
       modeEl.classList.add("empty");
       rowEl.classList.add("disabled");
       fillEl.style.width = "0%";
-      fillEl.classList.remove("charging", "low", "lightning", "arcana", "venom");
+      fillEl.classList.remove("charging", "low", "lightning", "arcana", "venom", "wind");
       statusEl.textContent = "--";
       return;
     }
@@ -541,6 +547,7 @@ async function bootstrap(): Promise<void> {
     fillEl.classList.toggle("lightning", state.spell === "lightning");
     fillEl.classList.toggle("arcana", state.spell === "arcana");
     fillEl.classList.toggle("venom", state.spell === "venom");
+    fillEl.classList.toggle("wind", state.spell === "wind");
     fillEl.classList.toggle("charging", active);
     fillEl.classList.toggle("low", !active && state.capacity < SPELLS[state.spell].minCost);
 

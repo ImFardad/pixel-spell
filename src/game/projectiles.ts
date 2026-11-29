@@ -94,6 +94,41 @@ interface MiasmaZone {
   maxLife: number;
   tickTimer: number;
   tickDamage: number;
+  ignited: boolean;
+  igniteTimer: number;
+  igniteDuration: number;
+  igniterOwnerId: string;
+  smoking: boolean;
+  smokeTimer: number;
+  smokeDuration: number;
+  dispersing: boolean;
+  suckTargetId: number | null;
+  suckTimer: number;
+  suckDuration: number;
+  fx: PixelFxInstance;
+}
+
+interface Tornado {
+  id: number;
+  ownerId: string;
+  wx: number;
+  wy: number;
+  vfx: number;
+  vfy: number;
+  dirFx: number;
+  dirFy: number;
+  controlled: boolean;
+  steerTargetWx: number;
+  steerTargetWy: number;
+  hasSteerTarget: boolean;
+  steerHeartbeat: number;
+  pullRadiusW: number;
+  life: number;
+  maxLife: number;
+  absorbedGases: Array<{ remainingLife: number; tickDamage: number }>;
+  gasTickTimer: number;
+  hasSmoke: boolean;
+  fx: PixelFxInstance;
 }
 
 interface PendingSkyStrike {
@@ -262,6 +297,8 @@ export class ProjectileManager {
   private acidFlasks: AcidFlask[] = [];
   private acidPools: AcidPool[] = [];
   private miasmaZones: MiasmaZone[] = [];
+  private tornadoes: Tornado[] = [];
+  private nextTornadoId = 1;
   private skyStrikes: PendingSkyStrike[] = [];
   private electricZones: ElectricZone[] = [];
   private orbs: StormOrb[] = [];
@@ -298,6 +335,11 @@ export class ProjectileManager {
     for (let i = this.delayedCards.length - 1; i >= 0; i--) {
       if (this.delayedCards[i].ownerId === ownerId) {
         this.delayedCards.splice(i, 1);
+      }
+    }
+    for (let i = this.tornadoes.length - 1; i >= 0; i--) {
+      if (this.tornadoes[i].ownerId === ownerId) {
+        this.tornadoes[i].controlled = false;
       }
     }
     this.lastFullRecallByOwner.delete(ownerId);
@@ -780,7 +822,6 @@ export class ProjectileManager {
   ): { id: number; sx: number; sy: number; groundSy: number; zHeight: number } | null {
     let best: { id: number; sx: number; sy: number; groundSy: number; zHeight: number } | null = null;
     let bestScore = Infinity;
-
     for (const orb of this.orbs) {
       if (
         orb.shrinking ||
@@ -1281,12 +1322,22 @@ export class ProjectileManager {
             b.orbitPending = true;
           }
         }
-        this.lastFullRecallByOwner.delete(ownerId);
+        for (let i = this.tornadoes.length - 1; i >= 0; i--) {
+      if (this.tornadoes[i].ownerId === ownerId) {
+        this.tornadoes[i].controlled = false;
+      }
+    }
+    this.lastFullRecallByOwner.delete(ownerId);
       } else {
         this.lastFullRecallByOwner.set(ownerId, { side, time: this.elapsedTime });
       }
     } else if (recalledFullCharge && !allPlanted) {
-      this.lastFullRecallByOwner.delete(ownerId);
+      for (let i = this.tornadoes.length - 1; i >= 0; i--) {
+      if (this.tornadoes[i].ownerId === ownerId) {
+        this.tornadoes[i].controlled = false;
+      }
+    }
+    this.lastFullRecallByOwner.delete(ownerId);
     }
 
     return count;
@@ -1471,10 +1522,26 @@ export class ProjectileManager {
         }
       }
 
+      let hitMiasma = false;
+      if (!hitWall) {
+        hitMiasma = this.igniteMiasmaAt(
+          fb.wx,
+          fb.wy,
+          0.25,
+          fb.ownerId,
+          world,
+          vfx,
+          smoke,
+          dummies,
+          walls,
+          onImpact,
+        );
+      }
+
       const hitEdge =
         Math.abs(fb.wx) >= world.half - 0.1 || Math.abs(fb.wy) >= world.half - 0.1;
 
-      if (hitDummy || hitWall || hitEdge || fb.life >= fb.maxLife) {
+      if (hitDummy || hitMiasma || hitWall || hitEdge || fb.life >= fb.maxLife) {
         vfx.removeFx(fb.fx);
 
         const clampLim = world.half - 0.55;
@@ -1594,6 +1661,21 @@ export class ProjectileManager {
             break;
           }
         }
+      }
+
+      if (!hitWall) {
+        this.igniteMiasmaAt(
+          v.wx,
+          v.wy,
+          0.55,
+          v.ownerId,
+          world,
+          vfx,
+          smoke,
+          dummies,
+          walls,
+          onImpact,
+        );
       }
 
       v.tickTimer -= dt;
@@ -1744,6 +1826,21 @@ export class ProjectileManager {
             break;
           }
         }
+      }
+
+      if (!hitWall && (lob.z <= 22 || lob.z <= 0 || directDummyHit)) {
+        this.igniteMiasmaAt(
+          lob.wx,
+          lob.wy,
+          0.35,
+          lob.ownerId,
+          world,
+          vfx,
+          smoke,
+          dummies,
+          walls,
+          onImpact,
+        );
       }
 
       if (lob.z <= 0 || hitWall || directDummyHit) {
@@ -1926,7 +2023,7 @@ export class ProjectileManager {
             landPos.sy,
             walls,
           );
-          vfx.spawnMiasmaCloud(
+          const miasmaFx = vfx.spawnMiasmaCloud(
             landPos.sx,
             landPos.sy,
             cloudRadiusPx,
@@ -1972,6 +2069,18 @@ export class ProjectileManager {
             maxLife: cloudDur,
             tickTimer: 0.32,
             tickDamage: flask.chargeLevel >= 0.55 ? 8 : 5,
+            ignited: false,
+            igniteTimer: 0,
+            igniteDuration: 0.07,
+            igniterOwnerId: flask.ownerId,
+            smoking: false,
+            smokeTimer: 0,
+            smokeDuration: 1.45,
+            dispersing: false,
+            suckTargetId: null,
+            suckTimer: 0,
+            suckDuration: 0.32,
+            fx: miasmaFx,
           });
 
           const shakeMag = 1.0 + flask.chargeLevel * 1.1;
@@ -2125,9 +2234,83 @@ export class ProjectileManager {
       }
     }
 
-    // 3d) Tick lingering Miasma Gas Clouds
+    // 3d) Tick lingering Miasma Gas Clouds (swelling ignition -> smoke, wind dispersion, or tornado suction)
     for (let i = this.miasmaZones.length - 1; i >= 0; i--) {
       const zone = this.miasmaZones[i];
+      if (zone.suckTargetId !== null) {
+        const host = this.tornadoes.find(
+          (item) => item.id === zone.suckTargetId && item.ownerId === zone.ownerId,
+        );
+        if (!host) {
+          vfx.removeFx(zone.fx);
+          this.miasmaZones.splice(i, 1);
+          continue;
+        }
+        zone.suckTimer += dt;
+        const sf = Math.min(1, zone.suckTimer / zone.suckDuration);
+        const pullK = Math.min(1, 11 * dt);
+        const dx = host.wx - zone.wx;
+        const dy = host.wy - zone.wy;
+        zone.wx += (dx - dy * 0.35) * pullK;
+        zone.wy += (dy + dx * 0.35) * pullK;
+        const zPos = worldToScreen(zone.wx, zone.wy);
+        zone.fx.options.x = Math.round(zPos.sx);
+        zone.fx.options.y = Math.round(zPos.sy);
+        zone.fx.options.suckFrac = sf;
+        vfx.setSortY(zone.fx, zPos.sy + 1);
+        if (sf >= 1 || Math.hypot(host.wx - zone.wx, host.wy - zone.wy) <= 0.24) {
+          const remLife = Math.max(0.25, zone.maxLife - zone.life);
+          host.absorbedGases.push({ remainingLife: remLife, tickDamage: zone.tickDamage });
+          vfx.removeFx(zone.fx);
+          this.miasmaZones.splice(i, 1);
+        }
+        continue;
+      }
+      if (zone.dispersing) {
+        zone.smokeTimer += dt;
+        const df = Math.min(1, zone.smokeTimer / zone.smokeDuration);
+        zone.fx.options.dispersing = true;
+        zone.fx.options.disperseFrac = df;
+        if (zone.smokeTimer >= zone.smokeDuration) {
+          vfx.removeFx(zone.fx);
+          this.miasmaZones.splice(i, 1);
+        }
+        continue;
+      }
+      if (zone.smoking) {
+        zone.smokeTimer += dt;
+        const sf = Math.min(1, zone.smokeTimer / zone.smokeDuration);
+        zone.fx.options.smoking = true;
+        zone.fx.options.smokeFrac = sf;
+        if (zone.smokeTimer >= zone.smokeDuration) {
+          vfx.removeFx(zone.fx);
+          this.miasmaZones.splice(i, 1);
+        }
+        continue;
+      }
+      if (zone.ignited) {
+        zone.igniteTimer += dt;
+        const frac = Math.min(1, zone.igniteTimer / zone.igniteDuration);
+        zone.fx.options.ignited = true;
+        zone.fx.options.igniteFrac = frac;
+        if (Math.random() < dt * 30) {
+          const a = Math.random() * Math.PI * 2;
+          const r = Math.random() * zone.radiusW * (0.7 + frac * 0.4);
+          const fPos = worldToScreen(zone.wx + Math.cos(a) * r, zone.wy + Math.sin(a) * r);
+          world.spawnDust(
+            fPos.sx,
+            fPos.sy - 5 - Math.random() * 12,
+            Math.cos(a) * 18,
+            -18 - Math.random() * 20,
+            Math.random() < 0.35 ? "#ffffff" : Math.random() < 0.65 ? "#ffcf52" : "#ff6820",
+          );
+        }
+        if (zone.igniteTimer >= zone.igniteDuration) {
+          this.detonateMiasmaZone(i, zone.igniterOwnerId, world, vfx, smoke, dummies, walls, onImpact);
+        }
+        continue;
+      }
+
       zone.life += dt;
       if (zone.life >= zone.maxLife) {
         this.miasmaZones.splice(i, 1);
@@ -2159,6 +2342,161 @@ export class ProjectileManager {
             d.takeDamage(zone.tickDamage, 0, 0, false, "poison");
           }
         }
+      }
+    }
+
+    // 3e) Update controllable & drifting Wind Tornadoes
+    for (let i = this.tornadoes.length - 1; i >= 0; i--) {
+      const t = this.tornadoes[i];
+      t.life += dt;
+      if (t.life >= t.maxLife) {
+        vfx.removeFx(t.fx);
+        this.tornadoes.splice(i, 1);
+        continue;
+      }
+
+      if (t.controlled) {
+        t.steerHeartbeat -= dt;
+        if (t.steerHeartbeat <= 0) {
+          t.controlled = false;
+        } else if (t.hasSteerTarget) {
+          const curPos = worldToScreen(t.wx, t.wy);
+          const dstPos = worldToScreen(t.steerTargetWx, t.steerTargetWy);
+          const dxF = dstPos.sx - curPos.sx;
+          const dyF = (dstPos.sy - curPos.sy) / ISO_SQUASH;
+          const distF = Math.hypot(dxF, dyF);
+          if (distF > 6) {
+            const wantUx = dxF / distF;
+            const wantUy = dyF / distF;
+            const steerSpeed = 58;
+            const blend = Math.min(1, 7.5 * dt);
+            t.vfx += (wantUx * steerSpeed - t.vfx) * blend;
+            t.vfy += (wantUy * steerSpeed - t.vfy) * blend;
+            const spd = Math.hypot(t.vfx, t.vfy) || 1;
+            t.dirFx = t.vfx / spd;
+            t.dirFy = t.vfy / spd;
+          } else {
+            t.vfx *= Math.exp(-8 * dt);
+            t.vfy *= Math.exp(-8 * dt);
+          }
+        }
+      } else {
+        // Released tornado drifts gently on its own until its lifetime ends
+        const driftSpd = 38;
+        const curSpd = Math.hypot(t.vfx, t.vfy);
+        if (curSpd > 1) {
+          const targetVx = (t.vfx / curSpd) * driftSpd;
+          const targetVy = (t.vfy / curSpd) * driftSpd;
+          t.vfx += (targetVx - t.vfx) * Math.min(1, 3 * dt);
+          t.vfy += (targetVy - t.vfy) * Math.min(1, 3 * dt);
+        } else {
+          t.vfx = t.dirFx * driftSpd;
+          t.vfy = t.dirFy * driftSpd;
+        }
+      }
+
+      const delta = screenToWorld(t.vfx * dt, t.vfy * dt * ISO_SQUASH);
+      t.wx += delta.wx;
+      t.wy += delta.wy;
+
+      const lim = world.half - 0.35;
+      if (t.wx <= -lim || t.wx >= lim) {
+        t.wx = Math.max(-lim, Math.min(lim, t.wx));
+        t.vfx = t.controlled ? 0 : -t.vfx;
+        if (!t.controlled) t.dirFx = -t.dirFx;
+      }
+      if (t.wy <= -lim || t.wy >= lim) {
+        t.wy = Math.max(-lim, Math.min(lim, t.wy));
+        t.vfy = t.controlled ? 0 : -t.vfy;
+        if (!t.controlled) t.dirFy = -t.dirFy;
+      }
+
+      for (const w of walls) {
+        const res = w.resolveCircle(t.wx, t.wy, 0.36);
+        if (res.hit) {
+          t.wx = Math.max(-lim, Math.min(lim, res.wx));
+          t.wy = Math.max(-lim, Math.min(lim, res.wy));
+          const dot = t.vfx * res.nx + t.vfy * res.ny;
+          if (dot < 0) {
+            const bounce = t.controlled ? 1.0 : 1.6;
+            t.vfx -= bounce * dot * res.nx;
+            t.vfy -= bounce * dot * res.ny;
+          }
+        }
+      }
+
+      const pos = worldToScreen(t.wx, t.wy);
+      t.fx.options.x = Math.round(pos.sx);
+      t.fx.options.y = Math.round(pos.sy);
+      t.fx.options.lifeFrac = t.life / t.maxLife;
+      vfx.setSortY(t.fx, pos.sy);
+
+      // Begin smooth spiral suction of owner's Miasma Gas Clouds into the tornado
+      for (const zone of this.miasmaZones) {
+        if (
+          zone.ownerId !== t.ownerId ||
+          zone.suckTargetId !== null ||
+          zone.smoking ||
+          zone.dispersing ||
+          zone.ignited
+        ) {
+          continue;
+        }
+        if (
+          Math.hypot(zone.wx - t.wx, zone.wy - t.wy) <= t.pullRadiusW + zone.radiusW * 0.55 &&
+          !ProjectileManager.isBlockedByWall(t.wx, t.wy, zone.wx, zone.wy, walls, 0.05)
+        ) {
+          zone.suckTargetId = t.id;
+          zone.suckTimer = 0;
+          zone.tickDamage = 0;
+        }
+      }
+
+      // Tick absorbed gas lifetimes so gas expires naturally inside the tornado
+      for (let g = t.absorbedGases.length - 1; g >= 0; g--) {
+        t.absorbedGases[g].remainingLife -= dt;
+        if (t.absorbedGases[g].remainingLife <= 0) {
+          t.absorbedGases.splice(g, 1);
+        }
+      }
+
+      const hasGas = t.absorbedGases.length > 0;
+      t.hasSmoke = smoke.swirlVortex(pos.sx, pos.sy, t.pullRadiusW * 24, dt);
+      t.fx.options.hasGas = hasGas;
+      t.fx.options.hasSmoke = t.hasSmoke;
+
+      if (hasGas) {
+        t.gasTickTimer -= dt;
+        if (t.gasTickTimer <= 0) {
+          t.gasTickTimer = 0.42;
+          const maxDmg = t.absorbedGases.reduce((acc, g) => Math.max(acc, g.tickDamage), 5);
+          for (const d of dummies) {
+            if (!ProjectileManager.canHit(t.ownerId, d)) continue;
+            if (
+              Math.hypot(d.wx - t.wx, d.wy - t.wy) <= t.pullRadiusW * 0.88 + d.radius * 0.5 &&
+              !ProjectileManager.isBlockedByWall(t.wx, t.wy, d.wx, d.wy, walls, 0.05)
+            ) {
+              d.takeDamage(maxDmg, 0, 0, false, "poison");
+            }
+          }
+        }
+      }
+
+      // Pull & hold other players / demons / dummies inside the tornado vortex
+      for (const d of dummies) {
+        if (!d.isAlive || d.ownerId === t.ownerId) continue;
+        const dist = Math.hypot(d.wx - t.wx, d.wy - t.wy);
+        if (dist > t.pullRadiusW) continue;
+        if (ProjectileManager.isBlockedByWall(t.wx, t.wy, d.wx, d.wy, walls, 0.05)) continue;
+        const dPos = worldToScreen(d.wx, d.wy);
+        const dxF = pos.sx - dPos.sx;
+        const dyF = (pos.sy - dPos.sy) / ISO_SQUASH;
+        const dLen = Math.hypot(dxF, dyF) || 1;
+        const ux = dxF / dLen;
+        const uy = dyF / dLen;
+        const pullRate = dist > 0.38 ? 1750 : 650;
+        const swirlRate = 480;
+        d.applyKnockback?.((ux * pullRate - uy * swirlRate) * dt, (uy * pullRate + ux * swirlRate) * dt);
       }
     }
 
@@ -3147,6 +3485,19 @@ export class ProjectileManager {
       });
     }
 
+    for (const t of this.tornadoes) {
+      const pos = worldToScreen(t.wx, t.wy);
+      out.push({
+        sx: pos.sx,
+        sy: pos.sy - 12,
+        groundSy: pos.sy,
+        vx: t.vfx * 1.4,
+        vy: t.vfy * 1.4 * ISO_SQUASH,
+        radius: 36,
+        strength: 2.1,
+      });
+    }
+
     for (const orb of this.orbs) {
       const pos = worldToScreen(orb.wx, orb.wy);
       out.push({
@@ -3234,6 +3585,7 @@ export class ProjectileManager {
       this.acidFlasks.length === 0 &&
       this.acidPools.length === 0 &&
       this.miasmaZones.length === 0 &&
+      this.tornadoes.length === 0 &&
       this.electricZones.length === 0 &&
       this.orbs.length === 0 &&
       this.cards.length === 0 &&
@@ -3530,6 +3882,7 @@ export class ProjectileManager {
 
     // Toxic emerald floor tint beneath billowing Miasma Clouds
     for (const zone of this.miasmaZones) {
+      if (zone.smoking || zone.dispersing) continue;
       const lifeFrac = zone.life / zone.maxLife;
       const fade = lifeFrac > 0.75 ? Math.max(0, (1 - lifeFrac) / 0.25) : 1;
       const pos = worldToScreen(zone.wx, zone.wy);
@@ -3541,13 +3894,323 @@ export class ProjectileManager {
       ctx.translate(sx, sy);
       ctx.scale(1, ISO_SQUASH);
       const grad = ctx.createRadialGradient(0, 0, 3 * scale, 0, 0, glowR);
-      grad.addColorStop(0, `rgba(62, 232, 148, ${(0.16 * flicker * fade).toFixed(3)})`);
-      grad.addColorStop(1, "rgba(18, 112, 68, 0)");
+      if (zone.ignited) {
+        grad.addColorStop(0, `rgba(255, 146, 42, ${(0.34 * flicker).toFixed(3)})`);
+        grad.addColorStop(1, "rgba(212, 54, 16, 0)");
+      } else {
+        grad.addColorStop(0, `rgba(62, 232, 148, ${(0.16 * flicker * fade).toFixed(3)})`);
+        grad.addColorStop(1, "rgba(18, 112, 68, 0)");
+      }
       ctx.fillStyle = grad;
       ctx.beginPath();
       ctx.arc(0, 0, glowR, 0, Math.PI * 2);
       ctx.fill();
       ctx.restore();
+    }
+
+    // Swirling suction ring on the floor beneath active Wind Tornadoes
+    for (const t of this.tornadoes) {
+      const fade = t.life > t.maxLife - 0.8 ? Math.max(0, (t.maxLife - t.life) / 0.8) : 1;
+      const pos = worldToScreen(t.wx, t.wy);
+      const sx = Math.round((pos.sx - camX) * scale);
+      const sy = Math.round((pos.sy - camY) * scale);
+      const ringR = t.pullRadiusW * 22.6 * scale;
+      const hasGas = t.absorbedGases.length > 0;
+
+      ctx.save();
+      ctx.translate(sx, sy);
+      ctx.scale(1, ISO_SQUASH);
+      ctx.strokeStyle = hasGas
+        ? `rgba(64, 232, 148, ${(0.34 * fade * flicker).toFixed(3)})`
+        : `rgba(148, 245, 240, ${(0.26 * fade * flicker).toFixed(3)})`;
+      ctx.lineWidth = Math.max(1, scale * 0.75);
+      ctx.setLineDash([4 * scale, 4 * scale]);
+      ctx.lineDashOffset = -timeSec * 36 * scale;
+      ctx.beginPath();
+      ctx.arc(0, 0, ringR, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.restore();
+    }
+  }
+
+  private startMiasmaIgnition(
+    zone: MiasmaZone,
+    igniterOwnerId: string,
+    walls: readonly StoneWall[],
+    staggerDelay = 0,
+  ): void {
+    if (zone.ignited || zone.smoking || zone.dispersing) return;
+    zone.ignited = true;
+    zone.igniterOwnerId = igniterOwnerId;
+    zone.igniteTimer = -staggerDelay;
+    zone.fx.options.ignited = true;
+    zone.fx.options.igniteFrac = 0;
+
+    // Chain-ignite overlapping neighboring Miasma Clouds with a tiny cascade stagger
+    for (const other of this.miasmaZones) {
+      if (other === zone || other.ignited || other.smoking) continue;
+      if (
+        Math.hypot(other.wx - zone.wx, other.wy - zone.wy) <=
+          zone.radiusW + other.radiusW + 0.5 &&
+        !ProjectileManager.isBlockedByWall(zone.wx, zone.wy, other.wx, other.wy, walls, 0.05)
+      ) {
+        this.startMiasmaIgnition(other, igniterOwnerId, walls, staggerDelay + 0.015);
+      }
+    }
+  }
+
+  private detonateMiasmaZone(
+    index: number,
+    igniterOwnerId: string,
+    world: IsoWorld,
+    vfx: VfxManager,
+    smoke: SmokeManager | undefined,
+    dummies: readonly DamageableTarget[],
+    walls: readonly StoneWall[],
+    onImpact: (shakeMag: number, chargeLevel: number) => void,
+  ): void {
+    const zone = this.miasmaZones[index];
+    if (!zone) return;
+    // Transition the swollen explosive cloud into a spreading gray smoke cloud instead of popping out
+    zone.ignited = false;
+    zone.smoking = true;
+    zone.smokeTimer = 0;
+    zone.fx.options.ignited = false;
+    zone.fx.options.smoking = true;
+    zone.fx.options.smokeFrac = 0;
+
+    const pos = worldToScreen(zone.wx, zone.wy);
+    const blastRadius = zone.radiusW * 1.38;
+
+    vfx.spawnFireImpact(pos.sx, pos.sy, 2.0, pos.sy + 2, 1.15, 28, walls);
+    vfx.spawnGroundFire(pos.sx, pos.sy, 1.85, pos.sy, walls);
+    smoke?.applyBlast(pos.sx, pos.sy, 96, 560, walls);
+    smoke?.spawnImpactSmoke(pos.sx, pos.sy, 2.1, walls);
+    for (let k = 0; k < 4; k++) {
+      const ang = (k / 4) * Math.PI * 2 + 0.4;
+      const sxW = zone.wx + Math.cos(ang) * zone.radiusW * 0.65;
+      const syW = zone.wy + Math.sin(ang) * zone.radiusW * 0.65;
+      if (!ProjectileManager.isBlockedByWall(zone.wx, zone.wy, sxW, syW, walls, 0.08)) {
+        const sPos = worldToScreen(sxW, syW);
+        smoke?.spawnImpactSmoke(sPos.sx, sPos.sy, 1.55, walls);
+      }
+    }
+
+    for (let k = 0; k < 32; k++) {
+      const ang = (k / 32) * Math.PI * 2 + Math.random() * 0.35;
+      const sp = 48 + Math.random() * 72;
+      world.spawnDust(
+        pos.sx + (Math.random() - 0.5) * 12,
+        pos.sy - 6 - Math.random() * 10,
+        Math.cos(ang) * sp,
+        Math.sin(ang) * sp * 0.55 - 20 - Math.random() * 24,
+        k % 4 === 0
+          ? "#ffffff"
+          : k % 3 === 0
+            ? "#fff3b0"
+            : k % 2 === 0
+              ? "#ffae34"
+              : "#ff5a14",
+      );
+    }
+
+    for (const d of dummies) {
+      if (!ProjectileManager.canHit(igniterOwnerId, d)) continue;
+      if (
+        Math.hypot(d.wx - zone.wx, d.wy - zone.wy) <= d.radius + blastRadius &&
+        !ProjectileManager.isBlockedByWall(zone.wx, zone.wy, d.wx, d.wy, walls, 0.05)
+      ) {
+        const dPos = worldToScreen(d.wx, d.wy);
+        const dfx = dPos.sx - pos.sx;
+        const dfy = (dPos.sy - pos.sy) / ISO_SQUASH;
+        const dLen = Math.hypot(dfx, dfy) || 1;
+        d.takeDamage(20, dfx / dLen, dfy / dLen, true, "fire");
+        d.applyBurn(2.6, 5);
+      }
+    }
+
+    onImpact(2.3, 0.9);
+  }
+
+  private igniteMiasmaAt(
+    wx: number,
+    wy: number,
+    extraR: number,
+    igniterOwnerId: string,
+    _world: IsoWorld,
+    _vfx: VfxManager,
+    _smoke: SmokeManager | undefined,
+    _dummies: readonly DamageableTarget[],
+    walls: readonly StoneWall[],
+    _onImpact: (shakeMag: number, chargeLevel: number) => void,
+  ): boolean {
+    let ignitedAny = false;
+    for (const zone of this.miasmaZones) {
+      if (zone.ignited || zone.smoking || zone.dispersing) continue;
+      if (
+        Math.hypot(wx - zone.wx, wy - zone.wy) <= zone.radiusW + extraR &&
+        !ProjectileManager.isBlockedByWall(wx, wy, zone.wx, zone.wy, walls, 0.05)
+      ) {
+        this.startMiasmaIgnition(zone, igniterOwnerId, walls);
+        ignitedAny = true;
+      }
+    }
+    return ignitedAny;
+  }
+
+  igniteMiasmaInCone(
+    originWx: number,
+    originWy: number,
+    casterSx: number,
+    casterSy: number,
+    dirFx: number,
+    dirFy: number,
+    coneRangePx: number,
+    startHalfW: number,
+    endHalfW: number,
+    igniterOwnerId: string,
+    _world: IsoWorld,
+    _vfx: VfxManager,
+    _smoke: SmokeManager | undefined,
+    _dummies: readonly DamageableTarget[],
+    walls: readonly StoneWall[],
+    _onImpact: (shakeMag: number, chargeLevel: number) => void,
+  ): void {
+    for (const zone of this.miasmaZones) {
+      if (zone.ignited || zone.smoking || zone.dispersing) continue;
+      const zPos = worldToScreen(zone.wx, zone.wy);
+      const dxF = zPos.sx - casterSx;
+      const dyF = (zPos.sy - casterSy) / ISO_SQUASH;
+      const proj = dxF * dirFx + dyF * dirFy;
+      const cloudPx = zone.radiusW * 22.6;
+      if (proj < -cloudPx * 0.35 || proj > coneRangePx + cloudPx * 0.75) continue;
+      const clampedProj = Math.max(0, Math.min(coneRangePx, proj));
+      const maxHalfW =
+        startHalfW + (clampedProj / coneRangePx) * (endHalfW - startHalfW) + cloudPx * 0.65;
+      const perp = Math.abs(dxF * -dirFy + dyF * dirFx);
+      if (perp > maxHalfW) continue;
+      if (ProjectileManager.isBlockedByWall(originWx, originWy, zone.wx, zone.wy, walls, 0.05)) {
+        continue;
+      }
+      this.startMiasmaIgnition(zone, igniterOwnerId, walls);
+    }
+  }
+
+  disperseMiasmaInCone(
+    originWx: number,
+    originWy: number,
+    casterSx: number,
+    casterSy: number,
+    dirFx: number,
+    dirFy: number,
+    coneRangePx: number,
+    startHalfW: number,
+    endHalfW: number,
+    walls: readonly StoneWall[],
+    world: IsoWorld,
+    pullInward = false,
+  ): void {
+    for (const zone of this.miasmaZones) {
+      if (zone.smoking || zone.dispersing) continue;
+      const zPos = worldToScreen(zone.wx, zone.wy);
+      const dxF = zPos.sx - casterSx;
+      const dyF = (zPos.sy - casterSy) / ISO_SQUASH;
+      const proj = dxF * dirFx + dyF * dirFy;
+      const cloudPx = zone.radiusW * 22.6;
+      if (proj < -cloudPx * 0.35 || proj > coneRangePx + cloudPx * 0.75) continue;
+      const clampedProj = Math.max(0, Math.min(coneRangePx, proj));
+      const maxHalfW =
+        startHalfW + (clampedProj / coneRangePx) * (endHalfW - startHalfW) + cloudPx * 0.65;
+      const perp = Math.abs(dxF * -dirFy + dyF * dirFx);
+      if (perp > maxHalfW) continue;
+      if (ProjectileManager.isBlockedByWall(originWx, originWy, zone.wx, zone.wy, walls, 0.05)) {
+        continue;
+      }
+
+      // Neutralize poison damage & blow the green gas cloud away harmlessly (no heat/explosion)
+      zone.ignited = false;
+      zone.smoking = false;
+      zone.dispersing = true;
+      zone.tickDamage = 0;
+      zone.smokeTimer = 0;
+      zone.smokeDuration = 0.48;
+      zone.fx.options.ignited = false;
+      zone.fx.options.smoking = false;
+      zone.fx.options.dispersing = true;
+      zone.fx.options.disperseFrac = 0;
+      const windSign = pullInward ? -1 : 1;
+      zone.fx.options.disperseDx = dirFx * windSign;
+      zone.fx.options.disperseDy = dirFy * windSign;
+
+      for (let k = 0; k < 7; k++) {
+        world.spawnDust(
+          zPos.sx + (Math.random() - 0.5) * 14,
+          zPos.sy - 6 - Math.random() * 8,
+          dirFx * windSign * (48 + Math.random() * 42) + (Math.random() - 0.5) * 20,
+          dirFy * windSign * (48 + Math.random() * 42) * ISO_SQUASH - 10,
+          k % 2 === 0 ? "#c8fff9" : "#6ee8b8",
+        );
+      }
+    }
+  }
+
+  spawnTornado(
+    startWx: number,
+    startWy: number,
+    dirFx: number,
+    dirFy: number,
+    vfx: VfxManager,
+    ownerId = "local",
+    forcedId?: number,
+  ): number {
+    const id = forcedId ?? this.nextTornadoId++;
+    const len = Math.hypot(dirFx, dirFy) || 1;
+    const ux = dirFx / len;
+    const uy = dirFy / len;
+    const speed = 56;
+    const pos = worldToScreen(startWx, startWy);
+    const fx = vfx.spawnWindTornado(pos.sx, pos.sy, pos.sy);
+    this.tornadoes.push({
+      id,
+      ownerId,
+      wx: startWx,
+      wy: startWy,
+      vfx: ux * speed,
+      vfy: uy * speed,
+      dirFx: ux,
+      dirFy: uy,
+      controlled: true,
+      steerTargetWx: startWx + ux * 2,
+      steerTargetWy: startWy + uy * 2,
+      hasSteerTarget: false,
+      steerHeartbeat: 0.25,
+      pullRadiusW: 2.05,
+      life: 0,
+      maxLife: 6.2,
+      absorbedGases: [],
+      gasTickTimer: 0.35,
+      hasSmoke: false,
+      fx,
+    });
+    return id;
+  }
+
+  steerTornado(tornadoId: number, targetWx: number, targetWy: number, ownerId = "local"): boolean {
+    const t = this.tornadoes.find(
+      (item) => item.id === tornadoId && item.ownerId === ownerId && item.controlled,
+    );
+    if (!t) return false;
+    t.steerTargetWx = targetWx;
+    t.steerTargetWy = targetWy;
+    t.hasSteerTarget = true;
+    t.steerHeartbeat = 0.25;
+    return true;
+  }
+
+  releaseTornado(tornadoId: number, ownerId = "local"): void {
+    const t = this.tornadoes.find((item) => item.id === tornadoId && item.ownerId === ownerId);
+    if (t) {
+      t.controlled = false;
     }
   }
 

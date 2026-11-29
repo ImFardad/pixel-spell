@@ -34,6 +34,8 @@ import * as stormDetonation from "../fx/stormDetonation";
 import * as stormOrb from "../fx/stormOrb";
 import * as timeMark from "../fx/timeMark";
 import * as venomPour from "../fx/venomPour";
+import * as windGust from "../fx/windGust";
+import * as windTornado from "../fx/windTornado";
 import type { CrystalColor } from "./stackRenderer";
 import type { StoneWall } from "../game/wall";
 
@@ -48,7 +50,18 @@ function rgbToHex(rgb: readonly [number, number, number]): string {
 
 export type VfxBucket = "ground" | "over";
 
-export type HandChargeTheme = "fire" | "lightning" | "arcane" | "venom";
+export type HandChargeTheme = "fire" | "lightning" | "arcane" | "venom" | "wind";
+
+const WIND_CYAN_RAMP = [
+  "#134d52",
+  "#28969c",
+  "#4fd8d8",
+  "#8cf7ec",
+  "#c9fff9",
+  "#ebfffd",
+  "#ffffff",
+  "#ffffff",
+] as const;
 
 const VENOM_GREEN_RAMP = [
   "#0c3b19",
@@ -399,10 +412,10 @@ export class VfxManager {
     duration = 5.8,
     sortY = Infinity,
     walls?: readonly StoneWall[],
-  ): void {
+  ): PixelFxInstance {
     const rx = Math.round(x);
     const ry = Math.round(y);
-    this.spawnAttachedFx(
+    return this.spawnAttachedFx(
       miasmaCloud,
       {
         x: rx,
@@ -411,6 +424,14 @@ export class VfxManager {
         originSy: ry,
         radiusPx,
         duration,
+        ignited: false,
+        igniteFrac: 0,
+        smoking: false,
+        smokeFrac: 0,
+        dispersing: false,
+        disperseFrac: 0,
+        disperseDx: 0,
+        disperseDy: 0,
         walls,
         palette: PAL.fire,
         light: 0.82,
@@ -501,7 +522,9 @@ export class VfxManager {
           ? ARCANE_PURPLE_RAMP
           : theme === "venom"
             ? VENOM_GREEN_RAMP
-            : PAL.fire;
+            : theme === "wind"
+              ? WIND_CYAN_RAMP
+              : PAL.fire;
     return this.spawnAttachedFx(
       handCharge,
       {
@@ -510,6 +533,59 @@ export class VfxManager {
         palette,
         charge: 0,
         light,
+      },
+      "over",
+      sortY,
+    );
+  }
+
+  spawnWindGust(
+    x: number,
+    y: number,
+    originSx: number,
+    originSy: number,
+    dirFx: number,
+    dirFy: number,
+    zHeight = 16,
+    power = 1.0,
+    sortY = Infinity,
+    walls?: readonly StoneWall[],
+    reverse = false,
+  ): void {
+    const rx = Math.round(x);
+    const ry = Math.round(y);
+    this.spawnAttachedFx(
+      windGust,
+      {
+        x: rx,
+        y: ry,
+        originSx: Math.round(originSx),
+        originSy: Math.round(originSy),
+        zHeight,
+        dirFx,
+        dirFy,
+        power,
+        reverse,
+        walls,
+        palette: PAL.fire,
+        light: 0.45,
+      },
+      "over",
+      sortY,
+    );
+  }
+
+  spawnWindTornado(x: number, y: number, sortY = Infinity): PixelFxInstance {
+    return this.spawnAttachedFx(
+      windTornado,
+      {
+        x: Math.round(x),
+        y: Math.round(y),
+        palette: PAL.fire,
+        hasGas: false,
+        hasSmoke: false,
+        lifeFrac: 0,
+        light: 0.65,
       },
       "over",
       sortY,
@@ -595,6 +671,14 @@ export class VfxManager {
         originSy: ry,
         radiusPx,
         duration,
+        ignited: false,
+        igniteFrac: 0,
+        smoking: false,
+        smokeFrac: 0,
+        dispersing: false,
+        disperseFrac: 0,
+        disperseDx: 0,
+        disperseDy: 0,
         walls,
         palette: PAL.fire,
         light: 0.9,

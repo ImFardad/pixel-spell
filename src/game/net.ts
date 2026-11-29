@@ -137,6 +137,36 @@ export type NetWizardAction =
     }
   | { kind: "recall_blades"; side: HandSide }
   | {
+      kind: "wind_push";
+      side: HandSide;
+      startWx: number;
+      startWy: number;
+      dirFx: number;
+      dirFy: number;
+      zHeight: number;
+      chargeLevel: number;
+    }
+  | {
+      kind: "wind_pull";
+      side: HandSide;
+      startWx: number;
+      startWy: number;
+      dirFx: number;
+      dirFy: number;
+      zHeight: number;
+      chargeLevel: number;
+    }
+  | {
+      kind: "tornado_spawn";
+      side: HandSide;
+      tornadoId: number;
+      startWx: number;
+      startWy: number;
+      dirFx: number;
+      dirFy: number;
+    }
+  | { kind: "tornado_release"; tornadoId: number }
+  | {
       kind: "fire_fireball";
       side: HandSide;
       startWx: number;

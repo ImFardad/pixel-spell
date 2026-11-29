@@ -136,6 +136,14 @@ export class MiniDemon implements DamageableTarget {
     this.slowFactor = Math.min(this.slowFactor, factor);
   }
 
+  applyKnockback(vx: number, vy: number): void {
+    if (this.hp <= 0) return;
+    this.vx += vx * 1.15;
+    this.vy += vy * 1.15;
+    this.hitFlashColor = "#b8fff8";
+    this.hitFlashTimer = Math.max(this.hitFlashTimer, 0.08);
+  }
+
   private static hasLineOfSight(
     x0: number,
     y0: number,

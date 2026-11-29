@@ -18,6 +18,15 @@ export const meta = {
     originSx: 0,
     originSy: 0,
     walls: undefined as readonly StoneWall[] | undefined,
+    ignited: false,
+    igniteFrac: 0,
+    smoking: false,
+    smokeFrac: 0,
+    dispersing: false,
+    disperseFrac: 0,
+    disperseDx: 0,
+    disperseDy: 0,
+    suckFrac: 0,
     seed: 149,
   },
 };
@@ -51,6 +60,15 @@ export function create(o: {
   originSx?: number;
   originSy?: number;
   walls?: readonly StoneWall[];
+  ignited?: boolean;
+  igniteFrac?: number;
+  smoking?: boolean;
+  smokeFrac?: number;
+  dispersing?: boolean;
+  disperseFrac?: number;
+  disperseDx?: number;
+  disperseDy?: number;
+  suckFrac?: number;
   seed: number;
 }) {
   fit(o.palette, 8);
@@ -65,6 +83,13 @@ export function create(o: {
   const GAS_MID = hex("#1b7849");
   const GAS_BRIGHT = hex("#40de80");
   const SPORE_LIGHT = hex("#b0ffd0");
+  const BLAST_DARK = hex("#7a1c08");
+  const BLAST_MID = hex("#ff6a18");
+  const BLAST_BRIGHT = hex("#ffd452");
+  const BLAST_CORE = hex("#fff7c2");
+  const SMOKE_DARK = hex("#262c34");
+  const SMOKE_MID = hex("#4e5663");
+  const SMOKE_LIGHT = hex("#848e9c");
 
   const lights = new Lights();
 
@@ -141,39 +166,149 @@ export function create(o: {
         s.z += s.vz * dt;
       }
     },
-    draw(p: {
-      circle(cx: number, cy: number, r: number, c: number, a?: number): void;
-      dot(x: number, y: number, c: number, a?: number): void;
-      glow(x: number, y: number, r: number, c: number, k: number): void;
-    }) {
+    draw(
+      p: {
+        circle(cx: number, cy: number, r: number, c: number, a?: number): void;
+        dot(x: number, y: number, c: number, a?: number): void;
+        glow(x: number, y: number, r: number, c: number, k: number): void;
+      },
+      _t?: number,
+      opts?: {
+        ignited?: boolean;
+        igniteFrac?: number;
+        smoking?: boolean;
+        smokeFrac?: number;
+        dispersing?: boolean;
+        disperseFrac?: number;
+        disperseDx?: number;
+        disperseDy?: number;
+        suckFrac?: number;
+      },
+    ) {
+      const ignited = Boolean(opts?.ignited ?? o.ignited);
+      const igniteFrac = Math.max(0, Math.min(1, opts?.igniteFrac ?? o.igniteFrac ?? 0));
+      const smoking = Boolean(opts?.smoking ?? o.smoking);
+      const smokeFrac = Math.max(0, Math.min(1, opts?.smokeFrac ?? o.smokeFrac ?? 0));
+      const dispersing = Boolean(opts?.dispersing ?? o.dispersing);
+      const disperseFrac = Math.max(0, Math.min(1, opts?.disperseFrac ?? o.disperseFrac ?? 0));
+      const disperseDx = opts?.disperseDx ?? o.disperseDx ?? 0;
+      const disperseDy = opts?.disperseDy ?? o.disperseDy ?? 0;
+      const suckFrac = Math.max(0, Math.min(1, opts?.suckFrac ?? o.suckFrac ?? 0));
       const lifeFrac = t / Dur;
-      if (lifeFrac >= 1) return;
+      if (!ignited && !smoking && !dispersing && suckFrac <= 0 && lifeFrac >= 1) return;
       const expand = Math.min(1, t / 0.5);
-      const spread = 0.28 + 0.72 * (1 - Math.pow(1 - expand, 2.3));
-      const fade = lifeFrac > 0.75 ? Math.max(0, (1 - lifeFrac) / 0.25) : 1;
+      const baseSpread = 0.28 + 0.72 * (1 - Math.pow(1 - expand, 2.3));
+      const swell =
+        suckFrac > 0
+          ? 1 - suckFrac * 0.74
+          : dispersing
+            ? 1 + disperseFrac * 0.72
+            : smoking
+              ? 1.36 + smokeFrac * 0.58
+              : ignited
+                ? 1 + igniteFrac * 0.36
+                : 1;
+      const spread = baseSpread * swell;
+      const fade =
+        suckFrac > 0
+          ? Math.max(0.25, 1 - suckFrac * 0.65)
+          : dispersing
+            ? Math.max(0, Math.pow(1 - disperseFrac, 1.35))
+            : smoking
+              ? Math.max(0, Math.pow(1 - smokeFrac, 1.35))
+              : ignited
+                ? 1
+                : lifeFrac > 0.75
+                  ? Math.max(0, (1 - lifeFrac) / 0.25)
+                  : 1;
+
+      const darkCol = smoking ? SMOKE_DARK : ignited ? BLAST_DARK : GAS_DARK;
+      const midCol = smoking
+        ? smokeFrac < 0.14
+          ? BLAST_MID
+          : SMOKE_MID
+        : ignited
+          ? BLAST_MID
+          : GAS_MID;
+      const brightCol = smoking
+        ? smokeFrac < 0.12
+          ? BLAST_BRIGHT
+          : SMOKE_LIGHT
+        : ignited
+          ? igniteFrac > 0.5
+            ? BLAST_CORE
+            : BLAST_BRIGHT
+          : GAS_BRIGHT;
+      const dotCol = smoking ? SMOKE_LIGHT : ignited ? BLAST_CORE : SPORE_LIGHT;
+
+      const driftX = dispersing ? disperseDx * disperseFrac * 34 : 0;
+      const driftY = dispersing ? disperseDy * disperseFrac * 34 * ISO_SQUASH : 0;
 
       for (const puff of puffs) {
-        const sx = puff.ox * spread + Math.cos(t * puff.orbitSpd + puff.phase) * puff.orbitR;
+        const sx =
+          driftX + puff.ox * spread + Math.cos(t * puff.orbitSpd + puff.phase) * puff.orbitR;
+        const rise =
+          suckFrac > 0
+            ? suckFrac * 14
+            : dispersing
+              ? disperseFrac * 5
+              : smoking
+                ? 4.5 + smokeFrac * 10.5
+                : ignited
+                  ? igniteFrac * 4.5
+                  : 0;
         const sy =
+          driftY +
           puff.oy * spread -
-          puff.z +
+          puff.z -
+          rise +
           Math.sin(t * puff.orbitSpd * 0.9 + puff.phase) * puff.orbitR * 0.55;
-        const col = puff.layer === 2 ? GAS_BRIGHT : puff.layer === 1 ? GAS_MID : GAS_DARK;
-        const alpha = (puff.layer === 2 ? 0.34 : puff.layer === 1 ? 0.42 : 0.48) * fade;
-        p.circle(sx, sy, puff.r * spread, col, alpha);
+        const col = puff.layer === 2 ? brightCol : puff.layer === 1 ? midCol : darkCol;
+        const alpha = (
+          smoking
+            ? puff.layer === 2
+              ? 0.44
+              : puff.layer === 1
+                ? 0.56
+                : 0.64
+            : ignited
+              ? puff.layer === 2
+                ? 0.58
+                : puff.layer === 1
+                  ? 0.68
+                  : 0.74
+              : puff.layer === 2
+                ? 0.34
+                : puff.layer === 1
+                  ? 0.42
+                  : 0.48
+        ) * fade;
+        const puffScale = smoking ? 1.42 + smokeFrac * 0.45 : ignited ? 1 + igniteFrac * 0.42 : 1;
+        p.circle(sx, sy, puff.r * baseSpread * puffScale, col, alpha);
       }
 
-      for (const s of spores) {
-        const u = s.life / s.maxLife;
-        p.dot(
-          Math.round(s.ox * spread),
-          Math.round(s.oy * spread - s.z),
-          SPORE_LIGHT,
-          (1 - u) * fade * 0.92,
+      if (!smoking) {
+        for (const s of spores) {
+          const u = s.life / s.maxLife;
+          p.dot(
+            Math.round(s.ox * spread),
+            Math.round(s.oy * spread - s.z),
+            dotCol,
+            (1 - u) * fade * 0.92,
+          );
+        }
+      }
+
+      const glowK = smoking ? Math.max(0, 1 - smokeFrac * 2.2) * 0.28 : ignited ? 0.52 + igniteFrac * 0.42 : 0.28;
+      if (glowK > 0.01) {
+        p.glow(
+          0,
+          -6,
+          radPx * (ignited ? 1.25 : 0.85) * spread,
+          ignited || smoking ? BLAST_MID : GAS_BRIGHT,
+          glowK * fade,
         );
       }
-
-      p.glow(0, -6, radPx * 0.85 * spread, GAS_BRIGHT, 0.28 * fade);
       lights.draw(p);
     },
   };
