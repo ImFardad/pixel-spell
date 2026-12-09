@@ -1,7 +1,7 @@
 export const ISO_SQUASH = 0.5;
 export const TILE_W = 32;
 export const TILE_H = 16;
-export const GRID_HALF = 10; // 20x20 isometric stone diamond arena
+export const GRID_HALF = 15; // 30x30 isometric stone diamond arena (50% larger per side)
 
 const SLAB_DEPTH = 22;
 const CANVAS_PAD_X = 24;
@@ -59,8 +59,8 @@ export class IsoWorld {
   private dust: DustParticle[] = [];
 
   constructor() {
-    const surfaceW = GRID_HALF * 2 * TILE_W; // 512
-    const surfaceH = GRID_HALF * 2 * TILE_H; // 256
+    const surfaceW = GRID_HALF * 2 * TILE_W; // 960
+    const surfaceH = GRID_HALF * 2 * TILE_H; // 480
     const cw = surfaceW + CANVAS_PAD_X * 2;
     const ch = surfaceH + SLAB_DEPTH + CANVAS_PAD_TOP + CANVAS_PAD_BOT;
 

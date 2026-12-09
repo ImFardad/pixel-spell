@@ -169,6 +169,16 @@ async function bootstrap(): Promise<void> {
     new StoneWall(-5, -3, -5, -5),
     new StoneWall(3, 5, 4, 4),
     new StoneWall(-1, 0, 6, 6),
+    new StoneWall(8, 10, -9, -9),
+    new StoneWall(10, 10, -4, -1),
+    new StoneWall(-10, -10, -10, -7),
+    new StoneWall(-4, -1, -11, -11),
+    new StoneWall(-11, -8, 4, 4),
+    new StoneWall(-8, -8, 9, 11),
+    new StoneWall(8, 11, 8, 8),
+    new StoneWall(3, 3, 10, 12),
+    new StoneWall(-11, -11, -2, -1),
+    new StoneWall(6, 7, -12, -12),
   ];
 
   const syncAllCrystalColors = (): void => {
