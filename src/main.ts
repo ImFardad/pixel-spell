@@ -16,13 +16,14 @@ import { SmokeManager, type SmokeInteractor } from "./game/smoke";
 import { StoneWall } from "./game/wall";
 import {
   SHIFT_ABILITIES,
-  SHIFT_ABILITY_LIST,
   SPELLS,
-  SPELL_LIST,
   type HandSide,
+  type ShiftAbilityId,
 } from "./game/spells";
 import { ISO_SQUASH, IsoWorld } from "./game/world";
 import { Wizard, type CastStacks, type InputState } from "./game/wizard";
+import { ModeRingWidget } from "./ui/modeRing";
+import { CustomizeMenu, createShiftAbilityIcon } from "./ui/customizeMenu";
 
 const SCALE = 3;
 
@@ -32,22 +33,14 @@ async function bootstrap(): Promise<void> {
   if (!maybeCtx) throw new Error("2D canvas context unavailable");
   const ctx: CanvasRenderingContext2D = maybeCtx;
 
-  const turntableEl = document.getElementById("turntable-state")!;
   const netBadgeEl = document.getElementById("net-badge");
   const shiftHudEl = document.getElementById("shift-hud")!;
-  const shiftLabelEl = document.getElementById("shift-label")!;
-  const blinkStatusEl = document.getElementById("blink-status")!;
+  const shiftIconSlot = document.getElementById("shift-icon-slot")!;
   const blinkFillEl = document.getElementById("blink-fill") as HTMLDivElement;
+  let renderedShiftIcon: ShiftAbilityId | null = null;
 
-  const capRowLeft = document.getElementById("cap-row-left")!;
-  const capFillLeft = document.getElementById("cap-fill-left") as HTMLDivElement;
-  const capStatusLeft = document.getElementById("cap-status-left")!;
-  const modeLeftEl = document.getElementById("mode-left") as HTMLButtonElement;
-
-  const capRowRight = document.getElementById("cap-row-right")!;
-  const capFillRight = document.getElementById("cap-fill-right") as HTMLDivElement;
-  const capStatusRight = document.getElementById("cap-status-right")!;
-  const modeRightEl = document.getElementById("mode-right") as HTMLButtonElement;
+  const modeRingLeft = new ModeRingWidget(document.getElementById("mode-ring-left")!, "left");
+  const modeRingRight = new ModeRingWidget(document.getElementById("mode-ring-right")!, "right");
 
   const loadAnimSet = async (prefix: string): Promise<LoadedStack[]> => {
     const [f0, f1, f3] = await Promise.all(
@@ -274,60 +267,61 @@ async function bootstrap(): Promise<void> {
   // Ambient arcane rune circle centered at isometric (0, 0)
   vfx.spawnRuneCircle(0, 0);
 
-  // Build interactive Loadout Menu (Left Hand, Right Hand, Shift Ability)
-  const pillGroups = document.querySelectorAll<HTMLElement>(".pill-group[data-hand]");
-  const shiftGroup = document.querySelector<HTMLElement>(".pill-group[data-shift]");
+  let customizeMenu: CustomizeMenu | null = null;
 
-  const renderLoadoutMenu = (): void => {
-    pillGroups.forEach((group) => {
-      const side = group.dataset.hand as HandSide;
-      const activeSpell = wizard.getHandSpell(side);
-      group.innerHTML = "";
-      for (const spell of SPELL_LIST) {
-        const btn = document.createElement("button");
-        btn.type = "button";
-        btn.className = `spell-pill${activeSpell === spell.id ? " active" : ""}`;
-        btn.dataset.spell = spell.id;
-        btn.textContent = spell.label;
-        btn.addEventListener("click", () => {
-          wizard.setHandSpell(side, spell.id, vfx);
-          syncAllCrystalColors();
-          renderLoadoutMenu();
-        });
-        group.appendChild(btn);
+  customizeMenu = new CustomizeMenu({
+    overlayEl: document.getElementById("customize-overlay")!,
+    panelEl: document.getElementById("customize-panel")!,
+    closeBtn: document.getElementById("customize-close") as HTMLButtonElement,
+    previewCanvas: document.getElementById("customize-preview") as HTMLCanvasElement,
+    hatContainer: document.getElementById("customize-hat-colors")!,
+    leftHandContainer: document.getElementById("customize-left-hand")!,
+    rightHandContainer: document.getElementById("customize-right-hand")!,
+    shiftContainer: document.getElementById("customize-shift-ability")!,
+    getState: () => ({
+      hatColorIndex: wizard.hatColorIndex,
+      leftSpell: wizard.getHandSpell("left"),
+      rightSpell: wizard.getHandSpell("right"),
+      shiftAbility: wizard.getShiftAbility(),
+      previewStack: localRig.frames[0],
+    }),
+    onSelectHat: (index) => {
+      wizard.hatColorIndex = index;
+      syncWizardHat(wizard, localRig);
+      customizeMenu?.syncSelections();
+    },
+    onSelectHandSpell: (side, spell) => {
+      wizard.setHandSpell(side, spell, vfx);
+      syncAllCrystalColors();
+      customizeMenu?.syncSelections();
+    },
+    onSelectShift: (ability) => {
+      wizard.setShiftAbility(ability, vfx);
+      syncAllCrystalColors();
+      customizeMenu?.syncSelections();
+    },
+    onOpenChange: (open) => {
+      if (open) {
+        setEHeld(false);
+        input.up = false;
+        input.down = false;
+        input.left = false;
+        input.right = false;
+        input.leftFireHeld = false;
+        input.rightFireHeld = false;
+        input.leftFireTapped = false;
+        input.rightFireTapped = false;
       }
-    });
-
-    if (shiftGroup) {
-      const activeShift = wizard.getShiftAbility();
-      shiftGroup.innerHTML = "";
-      for (const ability of SHIFT_ABILITY_LIST) {
-        const btn = document.createElement("button");
-        btn.type = "button";
-        btn.className = `spell-pill${activeShift === ability.id ? " active" : ""}`;
-        btn.dataset.shift = ability.id;
-        btn.textContent = ability.label;
-        btn.addEventListener("click", () => {
-          wizard.setShiftAbility(ability.id, vfx);
-          syncAllCrystalColors();
-          renderLoadoutMenu();
-        });
-        shiftGroup.appendChild(btn);
-      }
-    }
-  };
-  renderLoadoutMenu();
+    },
+  });
 
   const handleCycleMode = (side: HandSide): void => {
     const modes = SPELLS[wizard.getHandSpell(side)].modes;
     if (modes.length <= 1) return;
     wizard.cycleHandMode(side, vfx);
     syncAllCrystalColors();
-    renderLoadoutMenu();
+    customizeMenu?.syncSelections();
   };
-
-  modeLeftEl.addEventListener("click", () => handleCycleMode("left"));
-  modeRightEl.addEventListener("click", () => handleCycleMode("right"));
 
   const input: InputState = {
     up: false,
@@ -345,6 +339,12 @@ async function bootstrap(): Promise<void> {
   };
 
   let eHeld = false;
+  const setEHeld = (held: boolean): void => {
+    if (eHeld === held) return;
+    eHeld = held;
+    modeRingLeft.setExpanded(held);
+    modeRingRight.setExpanded(held);
+  };
   let camX = wizard.sx - window.innerWidth / (2 * SCALE);
   let camY = wizard.sy - window.innerHeight / (2 * SCALE);
   let shakeMag = 0;
@@ -364,6 +364,7 @@ async function bootstrap(): Promise<void> {
         wizard.label = selfLabel;
         wizard.hatColorIndex = hatColorIndex;
         syncWizardHat(wizard, localRig);
+        customizeMenu?.syncSelections();
         wizard.wx = spawnWx;
         wizard.wy = spawnWy;
         camX = wizard.sx - window.innerWidth / (2 * SCALE);
@@ -442,20 +443,28 @@ async function bootstrap(): Promise<void> {
 
   window.addEventListener("keydown", (e) => {
     const code = e.code;
+    if (code === "Tab") {
+      e.preventDefault();
+      if (!e.repeat) customizeMenu?.toggle();
+      return;
+    }
+    if (customizeMenu?.isOpen()) {
+      if (code === "Escape") {
+        e.preventDefault();
+        customizeMenu.setOpen(false);
+      }
+      return;
+    }
     if (code === "KeyW" || code === "ArrowUp") input.up = true;
     if (code === "KeyS" || code === "ArrowDown") input.down = true;
     if (code === "KeyA" || code === "ArrowLeft") input.left = true;
     if (code === "KeyD" || code === "ArrowRight") input.right = true;
-    if (code === "KeyE") eHeld = true;
+    if (code === "KeyE") setEHeld(true);
     if (code === "ShiftLeft" || code === "ShiftRight") {
       e.preventDefault();
       if (!e.repeat) {
         input.shiftPressed = true;
       }
-    }
-    if (code === "KeyR" && !e.repeat) {
-      wizard.turntableMode = !wizard.turntableMode;
-      turntableEl.textContent = wizard.turntableMode ? "ON" : "OFF";
     }
   });
 
@@ -465,7 +474,7 @@ async function bootstrap(): Promise<void> {
     if (code === "KeyS" || code === "ArrowDown") input.down = false;
     if (code === "KeyA" || code === "ArrowLeft") input.left = false;
     if (code === "KeyD" || code === "ArrowRight") input.right = false;
-    if (code === "KeyE") eHeld = false;
+    if (code === "KeyE") setEHeld(false);
   });
 
   window.addEventListener("mousemove", (e) => {
@@ -474,11 +483,16 @@ async function bootstrap(): Promise<void> {
     input.hasMouseMoved = true;
   });
 
-  canvas.addEventListener("contextmenu", (e) => {
-    e.preventDefault();
-  });
+  window.addEventListener(
+    "contextmenu",
+    (e) => {
+      e.preventDefault();
+    },
+    true,
+  );
 
   canvas.addEventListener("mousedown", (e) => {
+    if (customizeMenu?.isOpen()) return;
     input.mouseScreenX = e.clientX;
     input.mouseScreenY = e.clientY;
     input.hasMouseMoved = true;
@@ -503,7 +517,7 @@ async function bootstrap(): Promise<void> {
   });
 
   window.addEventListener("blur", () => {
-    eHeld = false;
+    setEHeld(false);
     input.up = false;
     input.down = false;
     input.left = false;
@@ -514,53 +528,17 @@ async function bootstrap(): Promise<void> {
     input.rightFireTapped = false;
   });
 
-  function updateHandHud(
-    side: HandSide,
-    rowEl: HTMLElement,
-    fillEl: HTMLDivElement,
-    statusEl: HTMLElement,
-    modeEl: HTMLButtonElement,
-  ): void {
+  function updateHandHud(side: HandSide, modeRing: ModeRingWidget): void {
     const state = wizard.getHandHudState(side);
-    modeEl.className = "mode-badge";
     if (state.spell === "none") {
-      modeEl.textContent = "--";
-      modeEl.classList.add("empty");
-      rowEl.classList.add("disabled");
-      fillEl.style.width = "0%";
-      fillEl.classList.remove("charging", "low", "lightning", "arcana", "venom", "wind");
-      statusEl.textContent = "--";
+      modeRing.update("none", null, 0, false, false);
       return;
     }
 
-    modeEl.textContent = state.modeLabel ?? "--";
-    if (state.modeId) {
-      modeEl.classList.add(`mode-${state.modeId}`);
-    } else {
-      modeEl.classList.add("empty");
-    }
-
-    rowEl.classList.remove("disabled");
-    const pct = Math.round((state.capacity / state.maxCapacity) * 100);
+    const capFrac = state.maxCapacity > 0 ? state.capacity / state.maxCapacity : 0;
     const active = state.isCharging || state.isChanneling;
-    fillEl.style.width = `${pct}%`;
-    fillEl.classList.toggle("lightning", state.spell === "lightning");
-    fillEl.classList.toggle("arcana", state.spell === "arcana");
-    fillEl.classList.toggle("venom", state.spell === "venom");
-    fillEl.classList.toggle("wind", state.spell === "wind");
-    fillEl.classList.toggle("charging", active);
-    fillEl.classList.toggle("low", !active && state.capacity < SPELLS[state.spell].minCost);
-
-    if (state.isChanneling) {
-      statusEl.textContent = state.spell === "fireball" ? "BURN!" : "ZAP!";
-    } else if (state.isCharging) {
-      const chgPct = Math.round(state.chargeLevel * 100);
-      statusEl.textContent = chgPct >= 99 ? "MAX!" : `CHG ${chgPct}%`;
-    } else if (state.capacity < SPELLS[state.spell].minCost) {
-      statusEl.textContent = "LOW";
-    } else {
-      statusEl.textContent = `${pct}%`;
-    }
+    const isLow = !active && state.capacity < SPELLS[state.spell].minCost;
+    modeRing.update(state.spell, state.modeId, capFrac, active, isLow);
   }
 
   let lastTime = performance.now();
@@ -835,17 +813,15 @@ async function bootstrap(): Promise<void> {
       ),
     ].sort((a, b) => a.sy - b.sy);
 
-    let prevSy: number | undefined;
+    vfx.beginOverPass();
+    smoke.beginPass();
     for (const item of drawables) {
-      const slice = { minY: prevSy, maxY: item.sy };
-      vfx.render(ctx, renderCamX, renderCamY, viewArtW, viewArtH, SCALE, "over", slice);
-      smoke.render(ctx, renderCamX, renderCamY, viewArtW, viewArtH, SCALE, slice);
+      vfx.renderOverUpTo(ctx, renderCamX, renderCamY, viewArtW, viewArtH, SCALE, item.sy);
+      smoke.renderUpTo(ctx, renderCamX, renderCamY, viewArtW, viewArtH, SCALE, item.sy);
       item.draw();
-      prevSy = item.sy;
     }
-    const tailSlice = { minY: prevSy };
-    vfx.render(ctx, renderCamX, renderCamY, viewArtW, viewArtH, SCALE, "over", tailSlice);
-    smoke.render(ctx, renderCamX, renderCamY, viewArtW, viewArtH, SCALE, tailSlice);
+    vfx.renderOverUpTo(ctx, renderCamX, renderCamY, viewArtW, viewArtH, SCALE, Infinity);
+    smoke.renderUpTo(ctx, renderCamX, renderCamY, viewArtW, viewArtH, SCALE, Infinity);
 
     // 8. Dummy, demon & player HP bars, labels & floating damage numbers crisp on top
     for (const d of dummies) {
@@ -883,73 +859,80 @@ async function bootstrap(): Promise<void> {
 
     // Update Shift Ability & Hand Capacity HUDs
     const shiftId = wizard.getShiftAbility();
+    if (shiftId !== renderedShiftIcon) {
+      renderedShiftIcon = shiftId;
+      shiftHudEl.dataset.shift = shiftId;
+      shiftIconSlot.replaceChildren(createShiftAbilityIcon(shiftId));
+    }
+
     if (shiftId === "none") {
       shiftHudEl.classList.add("disabled");
-      shiftLabelEl.textContent = "SHIFT · NONE";
-      blinkStatusEl.textContent = "--";
       blinkFillEl.style.width = "0%";
     } else if (shiftId === "cloak") {
       shiftHudEl.classList.remove("disabled");
-      shiftLabelEl.textContent = "SHADOW CLOAK";
       if (wizard.isCloaked) {
         const pct = (wizard.cloakTimer / wizard.cloakMaxDuration) * 100;
-        blinkStatusEl.textContent = `${wizard.cloakTimer.toFixed(1)}s`;
         blinkFillEl.style.width = `${pct.toFixed(1)}%`;
       } else if (wizard.cloakCooldown <= 0) {
-        blinkStatusEl.textContent = "READY";
         blinkFillEl.style.width = "100%";
       } else {
         const pct = (1 - wizard.cloakCooldown / wizard.cloakMaxCooldown) * 100;
-        blinkStatusEl.textContent = `${wizard.cloakCooldown.toFixed(1)}s`;
         blinkFillEl.style.width = `${pct.toFixed(1)}%`;
       }
     } else if (shiftId === "timeback") {
       shiftHudEl.classList.remove("disabled");
-      shiftLabelEl.textContent = "TIME BACK";
       if (wizard.timeDeployTimer > 0) {
         const pct = (1 - wizard.timeDeployTimer / wizard.timeDeployDuration) * 100;
-        blinkStatusEl.textContent = "MARK...";
         blinkFillEl.style.width = `${pct.toFixed(1)}%`;
-      } else if (wizard.timeMarkActive) {
-        blinkStatusEl.textContent = "REWIND";
-        blinkFillEl.style.width = "100%";
-      } else if (wizard.timeCooldown <= 0) {
-        blinkStatusEl.textContent = "READY";
+      } else if (wizard.timeMarkActive || wizard.timeCooldown <= 0) {
         blinkFillEl.style.width = "100%";
       } else {
         const pct = (1 - wizard.timeCooldown / wizard.timeMaxCooldown) * 100;
-        blinkStatusEl.textContent = `${wizard.timeCooldown.toFixed(1)}s`;
         blinkFillEl.style.width = `${pct.toFixed(1)}%`;
       }
     } else if (shiftId === "demon") {
       shiftHudEl.classList.remove("disabled");
-      shiftLabelEl.textContent = "DEMON SUMMON";
-      if (wizard.demonCount >= wizard.maxDemons) {
-        blinkStatusEl.textContent = `${wizard.demonCount}/${wizard.maxDemons} MAX`;
-        blinkFillEl.style.width = "100%";
-      } else if (wizard.demonCooldown <= 0) {
-        blinkStatusEl.textContent = `${wizard.demonCount}/${wizard.maxDemons} READY`;
+      if (wizard.demonCount >= wizard.maxDemons || wizard.demonCooldown <= 0) {
         blinkFillEl.style.width = "100%";
       } else {
         const pct = (1 - wizard.demonCooldown / wizard.demonMaxCooldown) * 100;
-        blinkStatusEl.textContent = `${wizard.demonCount}/${wizard.maxDemons} · ${wizard.demonCooldown.toFixed(1)}s`;
+        blinkFillEl.style.width = `${pct.toFixed(1)}%`;
+      }
+    } else if (shiftId === "shield") {
+      shiftHudEl.classList.remove("disabled");
+      if (wizard.shieldTimer > 0) {
+        const pct = (wizard.shieldTimer / wizard.shieldMaxDuration) * 100;
+        blinkFillEl.style.width = `${pct.toFixed(1)}%`;
+      } else if (wizard.shieldCooldown <= 0) {
+        blinkFillEl.style.width = "100%";
+      } else {
+        const pct = (1 - wizard.shieldCooldown / wizard.shieldMaxCooldown) * 100;
+        blinkFillEl.style.width = `${pct.toFixed(1)}%`;
+      }
+    } else if (shiftId === "heal") {
+      shiftHudEl.classList.remove("disabled");
+      if (wizard.healTimer > 0) {
+        const pct = (wizard.healTimer / wizard.healMaxDuration) * 100;
+        blinkFillEl.style.width = `${pct.toFixed(1)}%`;
+      } else if (wizard.healCooldown <= 0) {
+        blinkFillEl.style.width = "100%";
+      } else {
+        const pct = (1 - wizard.healCooldown / wizard.healMaxCooldown) * 100;
         blinkFillEl.style.width = `${pct.toFixed(1)}%`;
       }
     } else {
       shiftHudEl.classList.remove("disabled");
-      shiftLabelEl.textContent = "ARCANE BLINK";
       if (wizard.blinkCooldown <= 0) {
-        blinkStatusEl.textContent = "READY";
         blinkFillEl.style.width = "100%";
       } else {
         const pct = (1 - wizard.blinkCooldown / wizard.blinkMaxCooldown) * 100;
-        blinkStatusEl.textContent = `${wizard.blinkCooldown.toFixed(1)}s`;
         blinkFillEl.style.width = `${pct.toFixed(1)}%`;
       }
     }
 
-    updateHandHud("left", capRowLeft, capFillLeft, capStatusLeft, modeLeftEl);
-    updateHandHud("right", capRowRight, capFillRight, capStatusRight, modeRightEl);
+    updateHandHud("left", modeRingLeft);
+    updateHandHud("right", modeRingRight);
+    customizeMenu?.renderPreview(rawDt);
 
     requestAnimationFrame(frame);
   }

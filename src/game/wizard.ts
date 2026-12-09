@@ -24,6 +24,370 @@ import {
 } from "./spells";
 import { ISO_SQUASH, screenToWorld, worldToScreen, type IsoWorld } from "./world";
 
+const GOLDEN_SHIELD_SPRITE: readonly string[] = [
+  "..OOOOO..",
+  ".OGWWWGO.",
+  "OGWWGGGAO",
+  "OGWGCWGAO",
+  "OGGGCGGAO",
+  "OGGGCGGAO",
+  "OGGGGGAAO",
+  ".OGGGAAO.",
+  "..OGAAO..",
+  "...OAO...",
+  "....O....",
+];
+
+function drawPixelKiteShield(
+  ctx: CanvasRenderingContext2D,
+  centerPxX: number,
+  centerPxY: number,
+  scale: number,
+  widthFactor: number,
+  isBack: boolean,
+  flash: number,
+): void {
+  const rows = GOLDEN_SHIELD_SPRITE.length;
+  const cols = GOLDEN_SHIELD_SPRITE[0].length;
+  const wf = Math.max(0.36, Math.min(1, widthFactor));
+  const halfW = (cols * wf) * 0.5;
+  const halfH = rows * 0.5;
+
+  for (let py = 0; py < rows; py++) {
+    const row = GOLDEN_SHIELD_SPRITE[py];
+    const sy = centerPxY + Math.round(py - halfH) * scale;
+    let prevColX = Number.NaN;
+    for (let px = 0; px < cols; px++) {
+      const ch = row[px];
+      if (ch === ".") continue;
+      const sx = centerPxX + Math.round(px * wf - halfW) * scale;
+      if (sx === prevColX && wf < 0.99 && ch === "O") continue;
+      prevColX = sx;
+
+      if (flash > 0.25 && ch !== "O") {
+        ctx.fillStyle = "#fffbe6";
+      } else if (ch === "O") {
+        ctx.fillStyle = isBack ? "#120a03" : "#1c1004";
+      } else if (ch === "W") {
+        ctx.fillStyle = isBack ? "#f2d672" : "#fffbe0";
+      } else if (ch === "C") {
+        ctx.fillStyle = isBack ? "#ffe680" : "#ffffff";
+      } else if (ch === "G") {
+        ctx.fillStyle = isBack ? "#c98b1e" : "#ffd644";
+      } else {
+        ctx.fillStyle = isBack ? "#8f5410" : "#d4861a";
+      }
+      ctx.fillRect(sx, sy, scale, scale);
+    }
+  }
+}
+
+function drawOrbitingShieldsPass(
+  ctx: CanvasRenderingContext2D,
+  centerSx: number,
+  centerSy: number,
+  scale: number,
+  timeSec: number,
+  age: number,
+  fadeOut: number,
+  flash: number,
+  integrity: number,
+  frontPass: boolean,
+): void {
+  const gx = Math.round(centerSx);
+  const gy = Math.round(centerSy);
+  const deploy = Math.min(1, age / 0.26);
+  const ease = 1 - Math.pow(1 - deploy, 3);
+  const orbitR = 5 + 13.5 * ease;
+  const spin = timeSec * 2.5 + (1 - ease) * 1.8;
+  const count = Math.max(1, Math.min(4, Math.ceil(integrity * 4)));
+
+  ctx.save();
+  ctx.imageSmoothingEnabled = false;
+
+  // Soft additive golden aura around wizard + floor glow (rendered once in back pass)
+  if (!frontPass) {
+    const rMod = 0.4 + 0.6 * ease;
+    const pulse = 0.85 + 0.15 * Math.sin(timeSec * 7.5);
+    const auraR = (24 + flash * 5) * scale;
+    const bodyAuraY = gy - 14 * scale;
+
+    ctx.save();
+    ctx.globalCompositeOperation = "lighter";
+    ctx.globalAlpha = fadeOut * pulse;
+
+    const floorGrad = ctx.createRadialGradient(gx, gy, 2 * scale, gx, gy, 18 * rMod * scale);
+    floorGrad.addColorStop(0, flash > 0.2 ? "rgba(255, 244, 175, 0.3)" : "rgba(255, 206, 56, 0.22)");
+    floorGrad.addColorStop(1, "rgba(255, 190, 40, 0)");
+    ctx.fillStyle = floorGrad;
+    ctx.beginPath();
+    ctx.ellipse(gx, gy, 18 * rMod * scale, 9 * rMod * scale, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    const bodyGrad = ctx.createRadialGradient(gx, bodyAuraY, 3 * scale, gx, bodyAuraY, auraR);
+    bodyGrad.addColorStop(0, flash > 0.2 ? "rgba(255, 248, 195, 0.36)" : "rgba(255, 212, 68, 0.22)");
+    bodyGrad.addColorStop(0.6, "rgba(244, 172, 32, 0.08)");
+    bodyGrad.addColorStop(1, "rgba(244, 172, 32, 0)");
+    ctx.fillStyle = bodyGrad;
+    ctx.fillRect(gx - auraR, bodyAuraY - auraR, auraR * 2, auraR * 2);
+    ctx.restore();
+
+    ctx.globalAlpha = fadeOut * 0.85;
+    for (let i = 0; i < 32; i++) {
+      const a = (i / 32) * Math.PI * 2 + timeSec * 1.2;
+      const rxPx = Math.round(Math.cos(a) * 15 * rMod);
+      const ryPx = Math.round(Math.sin(a) * 7.5 * rMod);
+      ctx.fillStyle = i % 8 === 0 ? "#fff8cc" : i % 2 === 0 ? "#ffd444" : "#a86814";
+      ctx.fillRect(gx + rxPx * scale, gy + ryPx * scale, scale, scale);
+    }
+  }
+
+  // Thin golden arcane tether ring connecting the shields at torso height
+  ctx.globalAlpha = fadeOut * (frontPass ? 0.82 : 0.42);
+  for (let i = 0; i < 36; i++) {
+    const a = (i / 36) * Math.PI * 2 + spin * 0.5;
+    const isFront = Math.sin(a) >= 0;
+    if (isFront !== frontPass) continue;
+    const tx = Math.round(Math.cos(a) * orbitR);
+    const ty = Math.round(-15 + Math.sin(a) * orbitR * 0.44);
+    ctx.fillStyle = flash > 0.25 ? "#fffbe0" : i % 3 === 0 ? "#ffe678" : "#d4881c";
+    ctx.fillRect(gx + tx * scale, gy + ty * scale, scale, scale);
+  }
+
+  // 8 Rising golden pixel motes & twinkle glints swirling around orbit
+  for (let m = 0; m < 8; m++) {
+    const u = (timeSec * 0.65 + m / 8) % 1;
+    const ma = spin * 0.6 + m * ((Math.PI * 2) / 8);
+    if ((Math.sin(ma) >= 0) !== frontPass) continue;
+    const mx = gx + Math.round(Math.cos(ma) * (orbitR + 1.5 - u * 4)) * scale;
+    const my = gy + Math.round(-4 - u * 28 + Math.sin(ma) * 4) * scale;
+    const mAlpha = Math.sin(u * Math.PI) * fadeOut * (frontPass ? 0.92 : 0.55);
+    if (mAlpha <= 0.08) continue;
+    ctx.globalAlpha = mAlpha;
+    ctx.fillStyle = m % 2 === 0 ? "#fffbe0" : "#ffd23f";
+    ctx.fillRect(mx, my, scale, scale);
+    if (m % 3 === 0 && u > 0.25 && u < 0.75) {
+      ctx.globalAlpha = mAlpha * 0.55;
+      ctx.fillStyle = "#ffe678";
+      ctx.fillRect(mx - scale, my, scale, scale);
+      ctx.fillRect(mx + scale, my, scale, scale);
+      ctx.fillRect(mx, my - scale, scale, scale);
+      ctx.fillRect(mx, my + scale, scale, scale);
+    }
+  }
+
+  // Render active orbiting kite shields (4 -> 3 -> 2 -> 1 as integrity drops)
+  const sortedIndices: Array<{ i: number; a: number; sinA: number }> = [];
+  for (let i = 0; i < count; i++) {
+    const a = spin + (i * Math.PI * 2) / 4;
+    const sinA = Math.sin(a);
+    if ((sinA >= 0) !== frontPass) continue;
+    sortedIndices.push({ i, a, sinA });
+  }
+  sortedIndices.sort((p, q) => p.sinA - q.sinA);
+
+  for (const { i, a, sinA } of sortedIndices) {
+    const bob = Math.sin(timeSec * 4.2 + i * 1.6) * 1.5;
+    const sx = gx + Math.round(Math.cos(a) * orbitR) * scale;
+    const sy = gy + Math.round(-15 + sinA * orbitR * 0.44 + bob) * scale;
+
+    // Soft additive halo behind each orbiting kite shield
+    ctx.save();
+    ctx.globalCompositeOperation = "lighter";
+    ctx.globalAlpha = fadeOut * (frontPass ? 1 : 0.65);
+    const haloR = (flash > 0.2 ? 11.5 : 9) * scale;
+    const haloGrad = ctx.createRadialGradient(sx, sy, 1 * scale, sx, sy, haloR);
+    haloGrad.addColorStop(0, flash > 0.2 ? "rgba(255, 250, 200, 0.55)" : "rgba(255, 222, 92, 0.34)");
+    haloGrad.addColorStop(1, "rgba(255, 196, 48, 0)");
+    ctx.fillStyle = haloGrad;
+    ctx.fillRect(sx - haloR, sy - haloR, haloR * 2, haloR * 2);
+    ctx.restore();
+
+    // 5 tapering golden sparkle trail particles behind each orbiting shield
+    for (let t = 1; t <= 5; t++) {
+      const ta = a - t * 0.13;
+      const tx = gx + Math.round(Math.cos(ta) * orbitR) * scale;
+      const ty = gy + Math.round(-15 + Math.sin(ta) * orbitR * 0.44 + bob - t * 0.35) * scale;
+      ctx.globalAlpha = fadeOut * (frontPass ? 0.85 : 0.52) * (1 - t * 0.17);
+      ctx.fillStyle =
+        t === 1 ? "#ffffff" : t === 2 ? "#fff4b8" : t <= 4 ? "#ffd644" : "#e0961e";
+      ctx.fillRect(tx, ty, scale, scale);
+    }
+
+    // 3D foreshortening as shield turns sideways around the edges
+    const widthFactor = 0.42 + 0.58 * Math.abs(sinA);
+    ctx.globalAlpha = fadeOut * (frontPass ? 1 : 0.78);
+    drawPixelKiteShield(ctx, sx, sy, scale, widthFactor, !frontPass, flash);
+  }
+
+  ctx.restore();
+}
+
+function renderGoldenShieldBack(
+  ctx: CanvasRenderingContext2D,
+  centerSx: number,
+  centerSy: number,
+  scale: number,
+  timeSec: number,
+  age: number,
+  fadeOut: number,
+  flash: number,
+  integrity: number,
+): void {
+  drawOrbitingShieldsPass(ctx, centerSx, centerSy, scale, timeSec, age, fadeOut, flash, integrity, false);
+}
+
+function renderGoldenShieldFront(
+  ctx: CanvasRenderingContext2D,
+  centerSx: number,
+  centerSy: number,
+  scale: number,
+  timeSec: number,
+  age: number,
+  fadeOut: number,
+  flash: number,
+  integrity: number,
+): void {
+  drawOrbitingShieldsPass(ctx, centerSx, centerSy, scale, timeSec, age, fadeOut, flash, integrity, true);
+}
+
+function renderHealBack(
+  ctx: CanvasRenderingContext2D,
+  centerSx: number,
+  centerSy: number,
+  scale: number,
+  timeSec: number,
+  fadeOut: number,
+  pulseFrac: number,
+): void {
+  const gx = Math.round(centerSx);
+  const gy = Math.round(centerSy);
+  const glow = 0.8 + 0.2 * Math.sin(timeSec * 8);
+
+  ctx.save();
+  ctx.imageSmoothingEnabled = false;
+
+  // 1) Rotating double rose-pink & white sacred pixel circle at feet
+  ctx.globalAlpha = fadeOut * 0.88 * glow;
+  for (let i = 0; i < 30; i++) {
+    const a = (i / 30) * Math.PI * 2 - timeSec * 1.4;
+    const rx = Math.round(Math.cos(a) * 14);
+    const ry = Math.round(Math.sin(a) * 7);
+    ctx.fillStyle = i % 5 === 0 ? "#ffffff" : i % 2 === 0 ? "#ff85bc" : "#c73c7a";
+    ctx.fillRect(gx + rx * scale, gy + ry * scale, scale, scale);
+  }
+  for (let i = 0; i < 18; i++) {
+    const a = (i / 18) * Math.PI * 2 + timeSec * 2.0;
+    const rx = Math.round(Math.cos(a) * 9.5);
+    const ry = Math.round(Math.sin(a) * 4.8);
+    ctx.fillStyle = i % 3 === 0 ? "#ffd6e9" : "#a82d65";
+    ctx.fillRect(gx + rx * scale, gy + ry * scale, scale, scale);
+  }
+
+  // 2) Rear half (sin(a) < 0) of rising double-helix healing ribbons behind wizard
+  for (let strand = 0; strand < 2; strand++) {
+    const phase = strand * Math.PI + timeSec * 3.8;
+    for (let s = 0; s < 18; s++) {
+      const frac = s / 17;
+      const a = frac * Math.PI * 2.2 - phase;
+      if (Math.sin(a) >= 0) continue;
+      const rad = 11.5 - frac * 2.0;
+      const px = gx + Math.round(Math.cos(a) * rad) * scale;
+      const py = gy + Math.round(-frac * 31 + Math.sin(a) * 4.2) * scale;
+      ctx.globalAlpha = fadeOut * (0.35 + (1 - frac) * 0.45);
+      ctx.fillStyle = s > 13 ? "#ffffff" : "#f25c98";
+      ctx.fillRect(px, py, scale, scale);
+    }
+  }
+
+  // 3) Rear half of rising tick-pulse ring sweeping upward on every +8 HP tick
+  if (pulseFrac > 0) {
+    const prog = 1 - pulseFrac;
+    const ringZ = -prog * 32;
+    const ringR = 13 - prog * 3;
+    ctx.globalAlpha = fadeOut * pulseFrac * 0.85;
+    for (let i = 0; i < 20; i++) {
+      const a = (i / 20) * Math.PI * 2;
+      if (Math.sin(a) >= 0) continue;
+      const rx = gx + Math.round(Math.cos(a) * ringR) * scale;
+      const ry = gy + Math.round(ringZ + Math.sin(a) * ringR * 0.45) * scale;
+      ctx.fillStyle = i % 2 === 0 ? "#ffffff" : "#ff9ec8";
+      ctx.fillRect(rx, ry, scale, scale);
+    }
+  }
+
+  ctx.restore();
+}
+
+function renderHealFront(
+  ctx: CanvasRenderingContext2D,
+  centerSx: number,
+  centerSy: number,
+  scale: number,
+  timeSec: number,
+  fadeOut: number,
+  pulseFrac: number,
+): void {
+  const gx = Math.round(centerSx);
+  const gy = Math.round(centerSy);
+
+  ctx.save();
+  ctx.imageSmoothingEnabled = false;
+
+  // 1) Front half (sin(a) >= 0) of rising double-helix ribbons crossing in front of wizard
+  for (let strand = 0; strand < 2; strand++) {
+    const phase = strand * Math.PI + timeSec * 3.8;
+    for (let s = 0; s < 18; s++) {
+      const frac = s / 17;
+      const a = frac * Math.PI * 2.2 - phase;
+      if (Math.sin(a) < 0) continue;
+      const rad = 11.5 - frac * 2.0;
+      const px = gx + Math.round(Math.cos(a) * rad) * scale;
+      const py = gy + Math.round(-frac * 31 + Math.sin(a) * 4.2) * scale;
+      ctx.globalAlpha = fadeOut * (0.55 + (1 - frac) * 0.4);
+      ctx.fillStyle = s % 4 === 0 ? "#ffffff" : "#ff8ec0";
+      ctx.fillRect(px, py, scale, scale);
+    }
+  }
+
+  // 2) Front half of rising +8 HP tick-pulse ring
+  if (pulseFrac > 0) {
+    const prog = 1 - pulseFrac;
+    const ringZ = -prog * 32;
+    const ringR = 13 - prog * 3;
+    ctx.globalAlpha = fadeOut * pulseFrac;
+    for (let i = 0; i < 20; i++) {
+      const a = (i / 20) * Math.PI * 2;
+      if (Math.sin(a) < 0) continue;
+      const rx = gx + Math.round(Math.cos(a) * ringR) * scale;
+      const ry = gy + Math.round(ringZ + Math.sin(a) * ringR * 0.45) * scale;
+      ctx.fillStyle = i % 2 === 0 ? "#ffffff" : "#ffb8d8";
+      ctx.fillRect(rx, ry, scale, scale);
+    }
+  }
+
+  // 3) 6 crisp floating 3x3 pixel '+' crosses gently rising around the wizard
+  for (let i = 0; i < 6; i++) {
+    const u = (timeSec * 0.72 + i / 6) % 1;
+    const ang = i * 1.15 + timeSec * 1.5;
+    const px = gx + Math.round(Math.cos(ang) * (9 + (i % 2) * 3.5)) * scale;
+    const py = gy + Math.round(-4 - u * 30) * scale;
+    const alpha = Math.sin(u * Math.PI) * fadeOut;
+    if (alpha <= 0.08) continue;
+
+    ctx.globalAlpha = alpha;
+    ctx.fillStyle = "#ffffff";
+    ctx.fillRect(px, py, scale, scale);
+    ctx.fillStyle = i % 2 === 0 ? "#ff8ec0" : "#ffd6e9";
+    ctx.fillRect(px - scale, py, scale, scale);
+    ctx.fillRect(px + scale, py, scale, scale);
+    ctx.fillRect(px, py - scale, scale, scale);
+    ctx.fillRect(px, py + scale, scale, scale);
+  }
+
+  ctx.restore();
+}
+
 export interface InputState {
   up: boolean;
   down: boolean;
@@ -200,7 +564,7 @@ export class Wizard implements DamageableTarget {
   private hitRegenDelay = 0;
   private damageNumbers: Array<{
     value: number;
-    kind: DamageKind;
+    kind: DamageKind | "heal" | "shield";
     life: number;
     maxLife: number;
     ox: number;
@@ -240,6 +604,20 @@ export class Wizard implements DamageableTarget {
   readonly demonMaxCooldown = 2.2;
   demonCooldown = 0;
   private demons: MiniDemon[] = [];
+  readonly shieldMaxDuration = 3.0;
+  readonly shieldMaxCooldown = 7.5;
+  readonly shieldMaxHp = 65;
+  shieldTimer = 0;
+  shieldCooldown = 0;
+  shieldHp = 0;
+  private shieldHitFlash = 0;
+  private pendingShieldBurst = 0;
+  readonly healMaxDuration = 2.5;
+  readonly healMaxCooldown = 10.5;
+  healTimer = 0;
+  healCooldown = 0;
+  private healTickTimer = 0;
+  private healPulseTimer = 0;
   private shiftAbility: ShiftAbilityId = "none";
 
   private leftHand: HandState = createHandState("none");
@@ -388,6 +766,15 @@ export class Wizard implements DamageableTarget {
     this.cloakCooldown = 0;
     this.demons = [];
     this.demonCooldown = 0;
+    this.shieldTimer = 0;
+    this.shieldCooldown = 0;
+    this.shieldHp = 0;
+    this.shieldHitFlash = 0;
+    this.pendingShieldBurst = 0;
+    this.healTimer = 0;
+    this.healCooldown = 0;
+    this.healTickTimer = 0;
+    this.healPulseTimer = 0;
     if (this.timeMarkFx && vfx) {
       vfx.removeFx(this.timeMarkFx);
     }
@@ -544,17 +931,52 @@ export class Wizard implements DamageableTarget {
     isHeavy: boolean,
     kind: DamageKind = "fire",
   ): void {
-    const dmg = Math.max(1, Math.round(amount));
+    const rawDmg = Math.max(1, Math.round(amount));
+    let dmg = rawDmg;
+    const kbScale = isHeavy ? 135 : 68;
+
+    if (this.shieldTimer > 0 && this.shieldHp > 0) {
+      const absorbed = Math.min(this.shieldHp, dmg);
+      this.shieldHp -= absorbed;
+      this.shieldHitFlash = 0.16;
+      this.pendingShieldBurst = Math.max(this.pendingShieldBurst, this.shieldHp <= 0 ? 18 : 9);
+      dmg -= absorbed;
+
+      if (!this.isRemote && this.blinkAnimTime <= 0 && this.timeRewindAnimTime <= 0) {
+        this.vx += hitDirFx * kbScale * 0.45;
+        this.vy += hitDirFy * kbScale * 0.45;
+      }
+
+      if (this.shieldHp <= 0) {
+        this.shieldTimer = 0;
+        if (!this.isRemote) {
+          this.shieldCooldown = this.shieldMaxCooldown;
+          this.onAction?.({ kind: "shield", active: false, wx: this.wx, wy: this.wy });
+        }
+      }
+
+      if (dmg <= 0) {
+        this.damageNumbers.push({
+          value: absorbed,
+          kind: "shield",
+          life: 0,
+          maxLife: 0.55,
+          ox: (Math.random() - 0.5) * 9,
+          oy: -31 - Math.random() * 4,
+          isHeavy: false,
+        });
+        return;
+      }
+    } else if (!this.isRemote && this.blinkAnimTime <= 0 && this.timeRewindAnimTime <= 0) {
+      this.vx += hitDirFx * kbScale;
+      this.vy += hitDirFy * kbScale;
+    }
+
     this.hp = Math.max(1, this.hp - dmg);
     this.hitFlash = isHeavy ? 0.16 : 0.11;
     this.hitRegenDelay = 2.8;
     if (kind === "lightning") {
       this.shockTimer = Math.max(this.shockTimer, isHeavy ? 0.32 : 0.2);
-    }
-    const kbScale = isHeavy ? 135 : 68;
-    if (!this.isRemote && this.blinkAnimTime <= 0 && this.timeRewindAnimTime <= 0) {
-      this.vx += hitDirFx * kbScale;
-      this.vy += hitDirFy * kbScale;
     }
     this.damageNumbers.push({
       value: dmg,
@@ -636,6 +1058,90 @@ export class Wizard implements DamageableTarget {
       }
     } else {
       this.burnTickDamage = 0;
+    }
+
+    if (this.pendingShieldBurst > 0) {
+      const count = this.pendingShieldBurst;
+      this.pendingShieldBurst = 0;
+      const pos = worldToScreen(this.wx, this.wy);
+      for (let k = 0; k < count; k++) {
+        const a = (k / count) * Math.PI * 2 + Math.random() * 0.4;
+        const spd = 28 + Math.random() * (count > 12 ? 52 : 34);
+        world.spawnDust(
+          pos.sx + Math.cos(a) * 12,
+          pos.sy - 14 + Math.sin(a) * 7,
+          Math.cos(a) * spd,
+          Math.sin(a) * spd * 0.55 - 12 - Math.random() * 14,
+          k % 3 === 0 ? "#ffffff" : k % 2 === 0 ? "#fff4b8" : "#ffd644",
+        );
+      }
+    }
+
+    if (this.shieldHitFlash > 0) {
+      this.shieldHitFlash = Math.max(0, this.shieldHitFlash - dt);
+    }
+    if (this.shieldTimer > 0) {
+      this.shieldTimer = Math.max(0, this.shieldTimer - dt);
+      if (Math.random() < dt * 18) {
+        const pos = worldToScreen(this.wx, this.wy);
+        const a = Math.random() * Math.PI * 2;
+        world.spawnDust(
+          pos.sx + Math.cos(a) * (12 + Math.random() * 6),
+          pos.sy - 13 + Math.sin(a) * 8,
+          Math.cos(a) * 12,
+          -14 - Math.random() * 14,
+          Math.random() < 0.35 ? "#ffffff" : Math.random() < 0.7 ? "#fff6c2" : "#ffd23f",
+        );
+      }
+      if (this.shieldTimer <= 0) {
+        this.shieldHp = 0;
+        if (!this.isRemote) {
+          this.shieldCooldown = this.shieldMaxCooldown;
+          this.onAction?.({ kind: "shield", active: false, wx: this.wx, wy: this.wy });
+        }
+      }
+    }
+
+    if (this.healPulseTimer > 0) {
+      this.healPulseTimer = Math.max(0, this.healPulseTimer - dt);
+    }
+    if (this.healTimer > 0) {
+      this.healTimer = Math.max(0, this.healTimer - dt);
+      if (Math.random() < dt * 14) {
+        const pos = worldToScreen(this.wx, this.wy);
+        const a = Math.random() * Math.PI * 2;
+        world.spawnDust(
+          pos.sx + Math.cos(a) * (6 + Math.random() * 6),
+          pos.sy - 4 - Math.random() * 10,
+          (Math.random() - 0.5) * 8,
+          -16 - Math.random() * 14,
+          Math.random() < 0.35 ? "#ffffff" : Math.random() < 0.7 ? "#ff9ec8" : "#f25c98",
+        );
+      }
+      if (!this.isRemote) {
+        this.healTickTimer -= dt;
+        if (this.healTickTimer <= 0 && this.hp < this.maxHp) {
+          this.healTickTimer += 0.5;
+          this.healPulseTimer = 0.28;
+          const prevHp = this.hp;
+          this.hp = Math.min(this.maxHp, this.hp + 8);
+          const gained = Math.round(this.hp - prevHp);
+          if (gained > 0) {
+            this.damageNumbers.push({
+              value: gained,
+              kind: "heal",
+              life: 0,
+              maxLife: 0.68,
+              ox: (Math.random() - 0.5) * 10,
+              oy: -30 - Math.random() * 4,
+              isHeavy: false,
+            });
+          }
+        }
+        if (this.healTimer <= 0) {
+          this.healCooldown = this.healMaxCooldown;
+        }
+      }
     }
 
     if (this.hitRegenDelay > 0) {
@@ -1157,6 +1663,12 @@ export class Wizard implements DamageableTarget {
     if (this.demonCooldown > 0) {
       this.demonCooldown = Math.max(0, this.demonCooldown - dt);
     }
+    if (this.shieldTimer <= 0 && this.shieldCooldown > 0) {
+      this.shieldCooldown = Math.max(0, this.shieldCooldown - dt);
+    }
+    if (this.healTimer <= 0 && this.healCooldown > 0) {
+      this.healCooldown = Math.max(0, this.healCooldown - dt);
+    }
     if (this.timeDeployTimer > 0) {
       this.timeDeployTimer = Math.max(0, this.timeDeployTimer - dt);
       if (this.timeDeployTimer <= 0) {
@@ -1266,6 +1778,43 @@ export class Wizard implements DamageableTarget {
         }
         vfx.spawnFireImpact(imp.sx, imp.sy, 0.55, imp.sy, 0.45, 6, walls);
         onShake(0.9);
+      }
+    } else if (input.shiftPressed && this.shiftAbility === "shield") {
+      if (this.shieldTimer <= 0 && this.shieldCooldown <= 0) {
+        this.shieldTimer = this.shieldMaxDuration;
+        this.shieldHp = this.shieldMaxHp;
+        this.shieldHitFlash = 0.18;
+        this.onAction?.({ kind: "shield", active: true, wx: this.wx, wy: this.wy });
+        for (let k = 0; k < 12; k++) {
+          const a = (k / 12) * Math.PI * 2 + Math.random() * 0.3;
+          const sp = 24 + Math.random() * 28;
+          world.spawnDust(
+            this.sx + Math.cos(a) * 10,
+            this.sy - 12 + Math.sin(a) * 8,
+            Math.cos(a) * sp,
+            Math.sin(a) * sp * 0.55 - 10,
+            k % 3 === 0 ? "#ffffff" : k % 2 === 0 ? "#ffe566" : "#f4bc26",
+          );
+        }
+        onShake(0.8);
+      }
+    } else if (input.shiftPressed && this.shiftAbility === "heal") {
+      if (this.healTimer <= 0 && this.healCooldown <= 0 && this.hp < this.maxHp) {
+        this.healTimer = this.healMaxDuration;
+        this.healTickTimer = 0.05;
+        this.healPulseTimer = 0.28;
+        this.onAction?.({ kind: "heal", wx: this.wx, wy: this.wy });
+        for (let k = 0; k < 12; k++) {
+          const a = (k / 12) * Math.PI * 2 + Math.random() * 0.3;
+          const sp = 16 + Math.random() * 24;
+          world.spawnDust(
+            this.sx + Math.cos(a) * 8,
+            this.sy - 6 + Math.sin(a) * 5,
+            Math.cos(a) * sp,
+            -16 - Math.random() * 16,
+            k % 3 === 0 ? "#ffffff" : k % 2 === 0 ? "#ffb8d8" : "#f25c98",
+          );
+        }
       }
     }
 
@@ -1825,7 +2374,7 @@ export class Wizard implements DamageableTarget {
     const rangePx = 112 + c * 56;
     const startHalfW = 14;
     const endHalfW = 42 + c * 18;
-    const forceVel = isPull ? 440 + c * 320 : 480 + c * 340;
+    const forceVel = isPull ? 440 + c * 320 : 680 + c * 460;
 
     vfx.spawnWindGust(
       startSx,
@@ -1906,7 +2455,7 @@ export class Wizard implements DamageableTarget {
         const k = Math.max(0.55, 0.65 + 0.35 * (clampedProj / rangePx)) * closeDamp;
         d.applyKnockback?.((-dxF / dist) * forceVel * k, (-dyF / dist) * forceVel * k);
       } else {
-        const k = Math.max(0.45, 1 - 0.45 * (clampedProj / rangePx));
+        const k = Math.max(0.55, 1 - 0.35 * (clampedProj / rangePx));
         const sideOff = dxF * -dirFy + dyF * dirFx;
         const fanX = dirFx + -dirFy * (sideOff * 0.005);
         const fanY = dirFy + dirFx * (sideOff * 0.005);
@@ -3743,6 +4292,38 @@ export class Wizard implements DamageableTarget {
       alpha: (isZipping ? 0.18 : 0.42) * this.cloakAlpha,
     });
 
+    const shAge = this.shieldMaxDuration - this.shieldTimer;
+    const shFade = this.shieldTimer < 0.35 ? Math.max(0.25, this.shieldTimer / 0.35) : 1;
+    const shFlash = this.shieldHitFlash > 0 ? this.shieldHitFlash / 0.16 : 0;
+    const shIntegrity = this.shieldMaxHp > 0 ? this.shieldHp / this.shieldMaxHp : 1;
+    const healFade = this.healTimer < 0.35 ? Math.max(0.2, this.healTimer / 0.35) : 1;
+    const healPulse = this.healPulseTimer > 0 ? this.healPulseTimer / 0.28 : 0;
+
+    if (this.shieldTimer > 0) {
+      renderGoldenShieldBack(
+        ctx,
+        (posSx - camX) * scale,
+        (posSy - camY) * scale,
+        scale,
+        timeSec,
+        shAge,
+        shFade,
+        shFlash,
+        shIntegrity,
+      );
+    }
+    if (this.healTimer > 0) {
+      renderHealBack(
+        ctx,
+        (posSx - camX) * scale,
+        (posSy - camY) * scale,
+        scale,
+        timeSec,
+        healFade,
+        healPulse,
+      );
+    }
+
     if (isZipping) {
       renderer.draw(ctx, activeStack, {
         x: (posSx - camX) * scale,
@@ -3845,6 +4426,33 @@ export class Wizard implements DamageableTarget {
           alpha: flashAlpha,
         });
       }
+    }
+
+    // Front half of 3D Shield barrier & Heal spirals wrapping over wizard body
+    if (this.shieldTimer > 0) {
+      renderGoldenShieldFront(
+        ctx,
+        (posSx - camX) * scale,
+        (posSy - camY) * scale,
+        scale,
+        timeSec,
+        shAge,
+        shFade,
+        shFlash,
+        shIntegrity,
+      );
+    }
+
+    if (this.healTimer > 0) {
+      renderHealFront(
+        ctx,
+        (posSx - camX) * scale,
+        (posSy - camY) * scale,
+        scale,
+        timeSec,
+        healFade,
+        healPulse,
+      );
     }
   }
 
@@ -4483,6 +5091,17 @@ export class Wizard implements DamageableTarget {
         ctx.fillRect(bx, by, hpW, barH);
       }
 
+      if (this.shieldTimer > 0 && this.shieldHp > 0) {
+        const shW = Math.round((this.shieldHp / this.shieldMaxHp) * barW);
+        const sby = by - barH - scale;
+        ctx.fillStyle = "#0b0d16";
+        ctx.fillRect(bx - scale, sby - scale, barW + scale * 2, barH + scale);
+        ctx.fillStyle = "#2b2410";
+        ctx.fillRect(bx, sby, barW, barH - 1);
+        ctx.fillStyle = this.shieldHitFlash > 0 ? "#fffbe0" : "#ffd644";
+        ctx.fillRect(bx, sby, shW, barH - 1);
+      }
+
       if (this.isRemote) {
         ctx.font = `bold ${Math.max(10, 4 * scale)}px ui-monospace, monospace`;
         ctx.textAlign = "center";
@@ -4512,22 +5131,28 @@ export class Wizard implements DamageableTarget {
         ctx.globalAlpha = alpha;
         ctx.font = `bold ${fontSize}px ui-monospace, monospace`;
         ctx.fillStyle = "#080a12";
-        ctx.fillText(String(n.value), nx + 2, ny + 2);
+        const labelTxt =
+          n.kind === "heal" ? `+${n.value}` : n.kind === "shield" ? `[${n.value}]` : String(n.value);
+        ctx.fillText(labelTxt, nx + 2, ny + 2);
         ctx.fillStyle =
-          n.kind === "lightning"
-            ? "#8ce8ff"
-            : n.kind === "arcane"
-              ? "#de9eff"
-              : n.kind === "poison"
-                ? n.isHeavy
-                  ? "#d4ff6b"
-                  : "#84ff4d"
-                : n.kind === "burn"
-                  ? "#ff9e44"
-                  : n.isHeavy
-                    ? "#ffe066"
-                    : "#ff7252";
-        ctx.fillText(String(n.value), nx, ny);
+          n.kind === "heal"
+            ? "#ff9ec8"
+            : n.kind === "shield"
+              ? "#ffe066"
+              : n.kind === "lightning"
+                ? "#8ce8ff"
+                : n.kind === "arcane"
+                  ? "#de9eff"
+                  : n.kind === "poison"
+                    ? n.isHeavy
+                      ? "#d4ff6b"
+                      : "#84ff4d"
+                    : n.kind === "burn"
+                      ? "#ff9e44"
+                      : n.isHeavy
+                        ? "#ffe066"
+                        : "#ff7252";
+        ctx.fillText(labelTxt, nx, ny);
       }
       ctx.restore();
     }
@@ -4946,6 +5571,43 @@ export class Wizard implements DamageableTarget {
           const imp = new MiniDemon(action.wx, action.wy, slot, this.playerId);
           this.demons.push(imp);
           vfx.spawnFireImpact(imp.sx, imp.sy, 0.55, imp.sy, 0.45, 6, walls);
+        }
+        break;
+      }
+      case "shield": {
+        this.shieldTimer = action.active ? this.shieldMaxDuration : 0;
+        this.shieldHp = action.active ? this.shieldMaxHp : 0;
+        this.shieldHitFlash = 0.18;
+        if (action.active) {
+          const sp = worldToScreen(action.wx, action.wy);
+          for (let k = 0; k < 12; k++) {
+            const a = (k / 12) * Math.PI * 2 + Math.random() * 0.3;
+            const spd = 24 + Math.random() * 28;
+            world.spawnDust(
+              sp.sx + Math.cos(a) * 10,
+              sp.sy - 12 + Math.sin(a) * 8,
+              Math.cos(a) * spd,
+              Math.sin(a) * spd * 0.55 - 10,
+              k % 3 === 0 ? "#ffffff" : k % 2 === 0 ? "#ffe566" : "#f4bc26",
+            );
+          }
+        }
+        break;
+      }
+      case "heal": {
+        this.healTimer = this.healMaxDuration;
+        this.healPulseTimer = 0.28;
+        const sp = worldToScreen(action.wx, action.wy);
+        for (let k = 0; k < 12; k++) {
+          const a = (k / 12) * Math.PI * 2 + Math.random() * 0.3;
+          const spd = 16 + Math.random() * 24;
+          world.spawnDust(
+            sp.sx + Math.cos(a) * 8,
+            sp.sy - 6 + Math.sin(a) * 5,
+            Math.cos(a) * spd,
+            -16 - Math.random() * 16,
+            k % 3 === 0 ? "#ffffff" : k % 2 === 0 ? "#ffb8d8" : "#f25c98",
+          );
         }
         break;
       }

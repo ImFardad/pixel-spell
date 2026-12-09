@@ -26,9 +26,9 @@ export class MiniDemon implements DamageableTarget {
   readonly slotIndex: number;
   readonly radius = 0.24;
   readonly isSolid = false;
-  readonly maxHp = 55;
-  hp = 55;
-  private trailingHp = 55;
+  readonly maxHp = 75;
+  hp = 75;
+  private trailingHp = 75;
   readonly maxLife = 25;
   life = 0;
   spawnAge = 0;
@@ -38,6 +38,11 @@ export class MiniDemon implements DamageableTarget {
   attackAnimTimer = 0;
   lungeX = 0;
   lungeY = 0;
+  private firstStrikeReady = true;
+  private dashTimer = 0;
+  private dashDirUx = 0;
+  private dashDirUy = 0;
+  private dashTarget: DamageableTarget | null = null;
   private sparkAcc = 0;
   private hitFlashTimer = 0;
   private hitFlashColor = "#ffffff";
@@ -253,7 +258,60 @@ export class MiniDemon implements DamageableTarget {
     let desiredVx = 0;
     let desiredVy = 0;
 
-    if (target) {
+    if (this.dashTimer > 0) {
+      this.dashTimer = Math.max(0, this.dashTimer - dt);
+      const dtgt = this.dashTarget;
+      if (!dtgt || !dtgt.isAlive) {
+        this.dashTimer = 0;
+        this.dashTarget = null;
+      } else {
+        const tPos = worldToScreen(dtgt.wx, dtgt.wy);
+        const dxF = tPos.sx - myPos.sx;
+        const dyF = (tPos.sy - myPos.sy) / ISO_SQUASH;
+        const distF = Math.hypot(dxF, dyF) || 1;
+        this.dashDirUx = dxF / distF;
+        this.dashDirUy = dyF / distF;
+        if (Math.abs(this.dashDirUx) > 0.12) this.facingX = this.dashDirUx >= 0 ? 1 : -1;
+
+        desiredVx = this.dashDirUx * 320;
+        desiredVy = this.dashDirUy * 320;
+        this.vx = desiredVx;
+        this.vy = desiredVy;
+
+        world.spawnDust(
+          myPos.sx + (Math.random() - 0.5) * 5,
+          myPos.sy - 6 - Math.random() * 5,
+          -this.dashDirUx * (24 + Math.random() * 20),
+          -this.dashDirUy * 14 - 8,
+          Math.random() < 0.45 ? "#ffe082" : "#ff3b52",
+        );
+
+        const dDist = Math.hypot(dtgt.wx - this.wx, dtgt.wy - this.wy);
+        if (dDist <= dtgt.radius + 0.72 || this.dashTimer <= 0) {
+          if (dDist <= dtgt.radius + 0.95) {
+            dtgt.takeDamage(18, this.dashDirUx, this.dashDirUy, true, "fire");
+            for (let k = 0; k < 14; k++) {
+              const ang = Math.atan2(this.dashDirUy, this.dashDirUx) + (Math.random() - 0.5) * 1.9;
+              const spd = 48 + Math.random() * 62;
+              world.spawnDust(
+                tPos.sx + (Math.random() - 0.5) * 6,
+                tPos.sy - 11 + (Math.random() - 0.5) * 6,
+                Math.cos(ang) * spd,
+                Math.sin(ang) * spd * 0.55 - 12 - Math.random() * 10,
+                k < 4 ? "#ffffff" : k < 8 ? "#ffe082" : k % 2 === 0 ? "#ff3b52" : "#ff7a33",
+              );
+            }
+          }
+          this.firstStrikeReady = false;
+          this.dashTimer = 0;
+          this.dashTarget = null;
+          this.attackCooldown = 0.75;
+          this.attackAnimTimer = 0.32;
+          this.lungeX = this.dashDirUx;
+          this.lungeY = this.dashDirUy;
+        }
+      }
+    } else if (target) {
       const tPos = worldToScreen(target.wx, target.wy);
       const dxF = tPos.sx - myPos.sx;
       const dyF = (tPos.sy - myPos.sy) / ISO_SQUASH;
@@ -262,7 +320,25 @@ export class MiniDemon implements DamageableTarget {
       const uy = dyF / distF;
       if (Math.abs(ux) > 0.12) this.facingX = ux >= 0 ? 1 : -1;
 
-      if (bestDist <= target.radius + 0.58) {
+      if (this.firstStrikeReady && this.attackCooldown <= 0 && bestDist <= target.radius + 2.5) {
+        this.dashTimer = 0.24;
+        this.dashDirUx = ux;
+        this.dashDirUy = uy;
+        this.dashTarget = target;
+        desiredVx = ux * 320;
+        desiredVy = uy * 320;
+        this.vx = desiredVx;
+        this.vy = desiredVy;
+        for (let k = 0; k < 8; k++) {
+          world.spawnDust(
+            myPos.sx + (Math.random() - 0.5) * 6,
+            myPos.sy - 6 - Math.random() * 4,
+            -ux * (30 + Math.random() * 30) + (Math.random() - 0.5) * 18,
+            -uy * 16 - 8 - Math.random() * 8,
+            k % 2 === 0 ? "#ffe082" : "#ff3b52",
+          );
+        }
+      } else if (bestDist <= target.radius + 0.58) {
         if (this.attackCooldown <= 0) {
           this.attackCooldown = 0.65;
           this.attackAnimTimer = 0.28;
@@ -353,6 +429,10 @@ export class MiniDemon implements DamageableTarget {
       if (res.hit) {
         this.wx = res.wx;
         this.wy = res.wy;
+        if (this.dashTimer > 0) {
+          this.dashTimer = 0;
+          this.dashTarget = null;
+        }
       }
     }
 

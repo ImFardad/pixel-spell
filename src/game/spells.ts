@@ -19,7 +19,7 @@ export type SpellModeId =
   | "wind_tornado"
   | "wind_pull";
 export type HandSide = "left" | "right";
-export type ShiftAbilityId = "none" | "blink" | "cloak" | "timeback" | "demon";
+export type ShiftAbilityId = "none" | "blink" | "cloak" | "timeback" | "demon" | "shield" | "heal";
 
 export interface SpellModeDef {
   id: SpellModeId;
@@ -334,6 +334,26 @@ export const SHIFT_ABILITIES: Record<ShiftAbilityId, ShiftAbilityDef> = {
     },
     auraRgb: "240, 48, 68",
   },
+  shield: {
+    id: "shield",
+    label: "Shield",
+    cooldown: 7.5,
+    crystalColor: {
+      outer: [244, 188, 38],
+      core: [255, 248, 192],
+    },
+    auraRgb: "255, 208, 64",
+  },
+  heal: {
+    id: "heal",
+    label: "Heal",
+    cooldown: 10.5,
+    crystalColor: {
+      outer: [242, 92, 152],
+      core: [255, 226, 242],
+    },
+    auraRgb: "245, 118, 174",
+  },
 };
 
 export const SPELL_LIST: readonly SpellDef[] = [
@@ -350,4 +370,6 @@ export const SHIFT_ABILITY_LIST: readonly ShiftAbilityDef[] = [
   SHIFT_ABILITIES.cloak,
   SHIFT_ABILITIES.timeback,
   SHIFT_ABILITIES.demon,
+  SHIFT_ABILITIES.shield,
+  SHIFT_ABILITIES.heal,
 ];

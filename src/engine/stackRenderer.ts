@@ -32,6 +32,7 @@ export interface LoadedStack {
   emissive?: HTMLImageElement | HTMLCanvasElement;
   emissiveMask?: HTMLImageElement;
   crystalAnchors?: CrystalAnchors;
+  version?: number;
   sliceCount: number;
   sliceW: number;
   sliceH: number;
@@ -46,6 +47,7 @@ export function cloneLoadedStack(stack: LoadedStack): LoadedStack {
     ...stack,
     image: stack.baseImage ?? stack.image,
     emissive: stack.emissiveMask ?? stack.emissive,
+    version: stack.version ?? 0,
   };
 }
 
@@ -167,6 +169,7 @@ export function recolorStackHat(
 
   ctx.putImageData(img, 0, 0);
   stack.image = canvas;
+  stack.version = (stack.version ?? 0) + 1;
 }
 
 /**
@@ -258,6 +261,7 @@ export function recolorStackCrystals(
 
   ctx.putImageData(img, 0, 0);
   stack.emissive = canvas;
+  stack.version = (stack.version ?? 0) + 1;
   stack.crystalAnchors = {
     left: countL > 0 ? { lx: sumLx / countL, ly: sumLy / countL, lz: sumLz / countL } : { lx: 0, ly: 0, lz: 15 },
     right: countR > 0 ? { lx: sumRx / countR, ly: sumRy / countR, lz: sumRz / countR } : { lx: 0, ly: 0, lz: 15 },
@@ -265,21 +269,99 @@ export function recolorStackCrystals(
   };
 }
 
+interface CachedStackFrame {
+  canvas: HTMLCanvasElement;
+  ctx: CanvasRenderingContext2D;
+  bw: number;
+  bh: number;
+  cx: number;
+  baseY: number;
+}
+
+const MAX_STACK_CACHE = 64;
+const TWO_PI = Math.PI * 2;
+
 /**
- * Renders Fake-3D sprite-stacked strips into a reusable 1x offscreen art-pixel buffer,
- * applies a crisp 1px silhouette outline, and blits onto the display canvas at integer scale.
+ * Renders Fake-3D sprite-stacked strips into GPU-accelerated offscreen canvases,
+ * applies crisp 1px silhouette outlines purely on GPU, and blits cached poses in 1 drawImage.
  */
 export class StackRenderer {
   private bufCanvas: HTMLCanvasElement;
   private bufCtx: CanvasRenderingContext2D;
+  private silCanvas: HTMLCanvasElement;
+  private silCtx: CanvasRenderingContext2D;
+  private stackIds = new WeakMap<LoadedStack, number>();
+  private nextStackId = 1;
+  private cache = new Map<string, CachedStackFrame>();
 
   constructor(bufW = 72, bufH = 92) {
     this.bufCanvas = document.createElement("canvas");
     this.bufCanvas.width = bufW;
     this.bufCanvas.height = bufH;
-    const bctx = this.bufCanvas.getContext("2d", { willReadFrequently: true });
+    const bctx = this.bufCanvas.getContext("2d");
     if (!bctx) throw new Error("Failed to acquire 2D context for StackRenderer");
     this.bufCtx = bctx;
+
+    this.silCanvas = document.createElement("canvas");
+    this.silCanvas.width = bufW;
+    this.silCanvas.height = bufH;
+    const sctx = this.silCanvas.getContext("2d");
+    if (!sctx) throw new Error("Failed to acquire silhouette 2D context for StackRenderer");
+    this.silCtx = sctx;
+  }
+
+  private getStackId(stack: LoadedStack): number {
+    let id = this.stackIds.get(stack);
+    if (id === undefined) {
+      id = this.nextStackId++;
+      this.stackIds.set(stack, id);
+    }
+    return id;
+  }
+
+  private getCachedEntry(key: string): CachedStackFrame | undefined {
+    const entry = this.cache.get(key);
+    if (!entry) return undefined;
+    // Refresh LRU order
+    this.cache.delete(key);
+    this.cache.set(key, entry);
+    return entry;
+  }
+
+  private storeCacheEntry(
+    key: string,
+    bw: number,
+    bh: number,
+    cx: number,
+    baseY: number,
+  ): CachedStackFrame | null {
+    let entry: CachedStackFrame | undefined;
+    if (this.cache.size >= MAX_STACK_CACHE) {
+      const oldestKey = this.cache.keys().next().value;
+      if (oldestKey !== undefined) {
+        entry = this.cache.get(oldestKey);
+        this.cache.delete(oldestKey);
+      }
+    }
+    if (!entry) {
+      const canvas = document.createElement("canvas");
+      const ctx = canvas.getContext("2d");
+      if (!ctx) return null;
+      entry = { canvas, ctx, bw: 0, bh: 0, cx, baseY };
+    }
+    if (entry.canvas.width !== bw || entry.canvas.height !== bh) {
+      entry.canvas.width = bw;
+      entry.canvas.height = bh;
+    }
+    entry.bw = bw;
+    entry.bh = bh;
+    entry.cx = cx;
+    entry.baseY = baseY;
+    entry.ctx.clearRect(0, 0, bw, bh);
+    entry.ctx.imageSmoothingEnabled = false;
+    entry.ctx.drawImage(this.bufCanvas, 0, 0, bw, bh, 0, 0, bw, bh);
+    this.cache.set(key, entry);
+    return entry;
   }
 
   private ensureSize(minW: number, minH: number): void {
@@ -288,6 +370,8 @@ export class StackRenderer {
       const h = Math.max(this.bufCanvas.height, minH);
       this.bufCanvas.width = w;
       this.bufCanvas.height = h;
+      this.silCanvas.width = w;
+      this.silCanvas.height = h;
     }
   }
 
@@ -303,6 +387,35 @@ export class StackRenderer {
     const tiltY = opts.tiltY ?? 0;
     const outline = opts.outline ?? true;
     const alpha = opts.alpha ?? 1;
+
+    const normTurn = ((opts.turn % TWO_PI) + TWO_PI) % TWO_PI;
+    const turnQ = Math.round((normTurn / TWO_PI) * 512) & 511;
+    const sid = this.getStackId(stack);
+    const ver = stack.version ?? 0;
+    const cacheKey = `b|${sid}|${ver}|${turnQ}|${Math.round(squash * 100)}|${Math.round(spacing * 100)}|${Math.round(hopY * 4)}|${Math.round(tiltX * 4)}|${Math.round(tiltY * 4)}|${outline ? 1 : 0}|${opts.tintHex ?? ""}`;
+
+    const scale = opts.scale;
+    const cached = this.getCachedEntry(cacheKey);
+    if (cached) {
+      const dx = Math.round(opts.x - cached.cx * scale);
+      const dy = Math.round(opts.y - cached.baseY * scale);
+      targetCtx.save();
+      targetCtx.imageSmoothingEnabled = false;
+      if (alpha < 1) targetCtx.globalAlpha = alpha;
+      targetCtx.drawImage(
+        cached.canvas,
+        0,
+        0,
+        cached.bw,
+        cached.bh,
+        dx,
+        dy,
+        cached.bw * scale,
+        cached.bh * scale,
+      );
+      targetCtx.restore();
+      return;
+    }
 
     const { sliceW: sw, sliceH: sh, sliceCount: count } = stack;
     const diag = Math.ceil(Math.hypot(sw, sh)) + 8;
@@ -324,6 +437,7 @@ export class StackRenderer {
     const oy = -(sh - 1) * 0.5;
     const denom = Math.max(1, count - 1);
     const hasEmissive = Boolean(stack.emissive && !opts.tintHex);
+    const snappedTurn = (turnQ / 512) * TWO_PI;
 
     for (let z = 0; z < count; z++) {
       const t = z / denom;
@@ -332,7 +446,7 @@ export class StackRenderer {
       bctx.save();
       bctx.translate(lx, ly);
       bctx.scale(1, squash);
-      bctx.rotate(opts.turn);
+      bctx.rotate(snappedTurn);
       bctx.drawImage(stack.image, z * sw, 0, sw, sh, ox, oy, sw, sh);
       if (hasEmissive && stack.emissive) {
         bctx.drawImage(stack.emissive, z * sw, 0, sw, sh, ox, oy, sw, sh);
@@ -349,10 +463,27 @@ export class StackRenderer {
     }
 
     if (outline) {
-      applyPixelOutline(bctx, bw, bh, 14, 16, 28);
+      const sctx = this.silCtx;
+      sctx.clearRect(0, 0, bw, bh);
+      sctx.globalCompositeOperation = "source-over";
+      sctx.imageSmoothingEnabled = false;
+      sctx.drawImage(this.bufCanvas, 0, 0);
+      sctx.globalCompositeOperation = "source-in";
+      sctx.fillStyle = "#0e101c";
+      sctx.fillRect(0, 0, bw, bh);
+
+      bctx.save();
+      bctx.globalCompositeOperation = "destination-over";
+      bctx.imageSmoothingEnabled = false;
+      bctx.drawImage(this.silCanvas, -1, 0);
+      bctx.drawImage(this.silCanvas, 1, 0);
+      bctx.drawImage(this.silCanvas, 0, -1);
+      bctx.drawImage(this.silCanvas, 0, 1);
+      bctx.restore();
     }
 
-    const scale = opts.scale;
+    this.storeCacheEntry(cacheKey, bw, bh, cx, baseY);
+
     const dx = Math.round(opts.x - cx * scale);
     const dy = Math.round(opts.y - baseY * scale);
 
@@ -386,6 +517,34 @@ export class StackRenderer {
     const hopY = opts.hopY ?? 0;
     const alpha = opts.alpha ?? 0.42;
 
+    const normTurn = ((opts.turn % TWO_PI) + TWO_PI) % TWO_PI;
+    const turnQ = Math.round((normTurn / TWO_PI) * 512) & 511;
+    const sid = this.getStackId(stack);
+    const cacheKey = `s|${sid}|${turnQ}|${Math.round(squash * 100)}|${Math.round(spacing * 100)}|${Math.round(hopY * 4)}`;
+
+    const scale = opts.scale;
+    const cached = this.getCachedEntry(cacheKey);
+    if (cached) {
+      const dx = Math.round(opts.x - cached.cx * scale);
+      const dy = Math.round(opts.y - cached.baseY * scale);
+      targetCtx.save();
+      targetCtx.imageSmoothingEnabled = false;
+      targetCtx.globalAlpha = alpha;
+      targetCtx.drawImage(
+        cached.canvas,
+        0,
+        0,
+        cached.bw,
+        cached.bh,
+        dx,
+        dy,
+        cached.bw * scale,
+        cached.bh * scale,
+      );
+      targetCtx.restore();
+      return;
+    }
+
     const sunX = 0.42;
     const sunY = 0.21;
     const { sliceW: sw, sliceH: sh, sliceCount: count } = stack;
@@ -407,6 +566,7 @@ export class StackRenderer {
 
     const ox = -(sw - 1) * 0.5;
     const oy = -(sh - 1) * 0.5;
+    const snappedTurn = (turnQ / 512) * TWO_PI;
 
     // Sample every 2nd slice plus top hat tip for a solid, connected cast silhouette
     for (let z = 0; z < count; z += 2) {
@@ -416,7 +576,7 @@ export class StackRenderer {
       bctx.save();
       bctx.translate(lx, ly);
       bctx.scale(1, squash);
-      bctx.rotate(opts.turn);
+      bctx.rotate(snappedTurn);
       bctx.drawImage(stack.image, z * sw, 0, sw, sh, ox, oy, sw, sh);
       bctx.restore();
     }
@@ -426,27 +586,20 @@ export class StackRenderer {
       bctx.save();
       bctx.translate(Math.round(cx + h * sunX), Math.round(baseY + h * sunY));
       bctx.scale(1, squash);
-      bctx.rotate(opts.turn);
+      bctx.rotate(snappedTurn);
       bctx.drawImage(stack.image, z * sw, 0, sw, sh, ox, oy, sw, sh);
       bctx.restore();
     }
 
-    // Snap silhouette to crisp 1x pixel art in deep cool shadow tone (#080a14)
-    const img = bctx.getImageData(0, 0, bw, bh);
-    const data = img.data;
-    for (let i = 0; i < data.length; i += 4) {
-      if (data[i + 3] > 64) {
-        data[i] = 8;
-        data[i + 1] = 10;
-        data[i + 2] = 20;
-        data[i + 3] = 255;
-      } else {
-        data[i + 3] = 0;
-      }
-    }
-    bctx.putImageData(img, 0, 0);
+    // Tint silhouette purely on GPU in deep cool shadow tone (#080a14) — zero getImageData stall
+    bctx.save();
+    bctx.globalCompositeOperation = "source-in";
+    bctx.fillStyle = "#080a14";
+    bctx.fillRect(0, 0, bw, bh);
+    bctx.restore();
 
-    const scale = opts.scale;
+    this.storeCacheEntry(cacheKey, bw, bh, cx, baseY);
+
     const dx = Math.round(opts.x - cx * scale);
     const dy = Math.round(opts.y - baseY * scale);
 
@@ -456,36 +609,4 @@ export class StackRenderer {
     targetCtx.drawImage(this.bufCanvas, 0, 0, bw, bh, dx, dy, bw * scale, bh * scale);
     targetCtx.restore();
   }
-}
-
-function applyPixelOutline(
-  ctx: CanvasRenderingContext2D,
-  w: number,
-  h: number,
-  r: number,
-  g: number,
-  b: number,
-): void {
-  const img = ctx.getImageData(0, 0, w, h);
-  const data = img.data;
-  const alpha = new Uint8Array(w * h);
-  for (let i = 0; i < alpha.length; i++) {
-    alpha[i] = data[i * 4 + 3] > 32 ? 1 : 0;
-  }
-
-  for (let y = 1; y < h - 1; y++) {
-    const row = y * w;
-    for (let x = 1; x < w - 1; x++) {
-      const idx = row + x;
-      if (alpha[idx]) continue;
-      if (alpha[idx - 1] || alpha[idx + 1] || alpha[idx - w] || alpha[idx + w]) {
-        const p = idx * 4;
-        data[p] = r;
-        data[p + 1] = g;
-        data[p + 2] = b;
-        data[p + 3] = 255;
-      }
-    }
-  }
-  ctx.putImageData(img, 0, 0);
 }

@@ -6,6 +6,10 @@ declare module "@pixelfx/core/index.js" {
     oy: number;
     color: Uint32Array;
     light: Uint32Array;
+    dirtyX0: number;
+    dirtyY0: number;
+    dirtyX1: number;
+    dirtyY1: number;
   }
 
   export interface PixelFxInstance {
@@ -154,6 +158,15 @@ declare module "@pixelfx/core/index.js" {
     bg?: number | Uint32Array | null,
     lightK?: number,
   ): Uint8ClampedArray;
+  export function compositeRect(
+    frame: PixelFxFrame,
+    out32: Uint32Array,
+    x0: number,
+    y0: number,
+    x1: number,
+    y1: number,
+    lightK?: number,
+  ): void;
 }
 
 declare module "@pixelfx/fx/arcane/_lib.js" {

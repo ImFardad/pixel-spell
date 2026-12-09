@@ -179,22 +179,28 @@ export class StoneWall {
     camY: number,
     scale: number,
   ): void {
-    const corners = [
-      worldToScreen(this.minWx, this.minWy),
-      worldToScreen(this.maxWx, this.minWy),
-      worldToScreen(this.maxWx, this.maxWy),
-      worldToScreen(this.minWx, this.maxWy),
+    // Match StackRenderer.drawProjectedShadow sun angle (sunX = 0.42, sunY = 0.21) & shadow tone (#080a14 @ 0.42)
+    const offSx = WALL_HEIGHT * 0.42;
+    const offSy = WALL_HEIGHT * 0.21;
+
+    const b0 = worldToScreen(this.minWx, this.minWy);
+    const b1 = worldToScreen(this.maxWx, this.minWy);
+    const b2 = worldToScreen(this.maxWx, this.maxWy);
+    const b3 = worldToScreen(this.minWx, this.maxWy);
+
+    const poly = [
+      b0,
+      { sx: b1.sx + offSx, sy: b1.sy + offSy },
+      { sx: b2.sx + offSx, sy: b2.sy + offSy },
+      b3,
     ];
 
-    const offSx = -6;
-    const offSy = 3;
-
     ctx.save();
-    ctx.fillStyle = "rgba(6, 8, 16, 0.34)";
+    ctx.fillStyle = "rgba(8, 10, 20, 0.42)";
     ctx.beginPath();
-    for (let i = 0; i < corners.length; i++) {
-      const px = Math.round((corners[i].sx + offSx - camX) * scale);
-      const py = Math.round((corners[i].sy + offSy - camY) * scale);
+    for (let i = 0; i < poly.length; i++) {
+      const px = Math.round((poly[i].sx - camX) * scale);
+      const py = Math.round((poly[i].sy - camY) * scale);
       if (i === 0) ctx.moveTo(px, py);
       else ctx.lineTo(px, py);
     }

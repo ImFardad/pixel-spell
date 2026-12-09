@@ -10,11 +10,39 @@ import { fit, toHex } from "./color.js";
  * `light` additive glow; composite() puts them together. Same shape as Sprite Fusion's VFX frames.
  */
 export function createFrame(w, h, ox = 0, oy = 0) {
-  return { w, h, ox, oy, color: new Uint32Array(w * h), light: new Uint32Array(w * h) };
+  return {
+    w,
+    h,
+    ox,
+    oy,
+    color: new Uint32Array(w * h),
+    light: new Uint32Array(w * h),
+    dirtyX0: w,
+    dirtyY0: h,
+    dirtyX1: -1,
+    dirtyY1: -1,
+  };
 }
 export function clearFrame(f) {
-  f.color.fill(0);
-  f.light.fill(0);
+  if (f.dirtyX0 === undefined) {
+    f.color.fill(0);
+    f.light.fill(0);
+    return f;
+  }
+  const x0 = f.dirtyX0, y0 = f.dirtyY0, x1 = f.dirtyX1, y1 = f.dirtyY1;
+  if (x1 >= x0 && y1 >= y0) {
+    const w = f.w;
+    for (let y = y0; y <= y1; y++) {
+      const start = y * w + x0;
+      const end = y * w + x1 + 1;
+      f.color.fill(0, start, end);
+      f.light.fill(0, start, end);
+    }
+  }
+  f.dirtyX0 = f.w;
+  f.dirtyY0 = f.h;
+  f.dirtyX1 = -1;
+  f.dirtyY1 = -1;
   return f;
 }
 
@@ -128,4 +156,44 @@ export function composite(f, out, bg = null, lightK = 1) {
     out[j] = r; out[j + 1] = g; out[j + 2] = b; out[j + 3] = a;
   }
   return out;
+}
+
+/**
+ * Fast transparent-bg compositor for a dirty pixel rectangle into a Uint32Array view over ImageData.data.buffer.
+ * Preserves exact alpha + additive light math while skipping untouched empty regions outside [x0..x1, y0..y1].
+ */
+export function compositeRect(f, out32, x0, y0, x1, y1, lightK = 1) {
+  const w = f.w, C = f.color, L = f.light;
+  for (let y = y0; y <= y1; y++) {
+    const row = y * w;
+    for (let x = x0; x <= x1; x++) {
+      const i = row + x;
+      const c = C[i], l = L[i] & 0xffffff;
+      if (c === 0 && l === 0) {
+        out32[i] = 0;
+        continue;
+      }
+      if (l === 0) {
+        out32[i] = c;
+        continue;
+      }
+      let r = c & 255, g = (c >>> 8) & 255, b = (c >>> 16) & 255, a = c >>> 24;
+      const lr = (l & 255) * lightK, lg = ((l >>> 8) & 255) * lightK, lb = ((l >>> 16) & 255) * lightK;
+      if (a < 255) {
+        const pa = a / 255, pr = r * pa + lr, pg = g * pa + lg, pb = b * pa + lb;
+        const na = Math.min(1, Math.max(pa, Math.max(lr, lg, lb) / 255));
+        if (na > 0) {
+          r = Math.min(255, (pr / na) | 0);
+          g = Math.min(255, (pg / na) | 0);
+          b = Math.min(255, (pb / na) | 0);
+          a = Math.min(255, Math.round(na * 255));
+        }
+      } else {
+        r = Math.min(255, (r + lr) | 0);
+        g = Math.min(255, (g + lg) | 0);
+        b = Math.min(255, (b + lb) | 0);
+      }
+      out32[i] = ((a & 255) << 24) | ((b & 255) << 16) | ((g & 255) << 8) | (r & 255);
+    }
+  }
 }

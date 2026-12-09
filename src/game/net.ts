@@ -196,7 +196,9 @@ export type NetWizardAction =
       dirFx: number;
       dirFy: number;
     }
-  | { kind: "summon_demons"; wx: number; wy: number };
+  | { kind: "summon_demons"; wx: number; wy: number }
+  | { kind: "shield"; active: boolean; wx: number; wy: number }
+  | { kind: "heal"; wx: number; wy: number };
 
 export type NetServerMessage =
   | {

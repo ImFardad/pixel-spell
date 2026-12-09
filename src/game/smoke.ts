@@ -61,6 +61,7 @@ export class SmokeManager {
   private imageData: ImageData | null = null;
   private pixelBuf: Uint32Array | null = null;
   private seedSeq = 1;
+  private renderCursor = 0;
 
   constructor() {
     this.canvas = document.createElement("canvas");
@@ -411,6 +412,41 @@ export class SmokeManager {
     return p.baseR * (0.65 + 0.35 * swell) + (p.maxR - p.baseR) * expand;
   }
 
+  beginPass(): void {
+    if (this.puffs.length > 1) {
+      this.puffs.sort((a, b) => a.groundSy - b.groundSy);
+    }
+    this.renderCursor = 0;
+  }
+
+  renderUpTo(
+    targetCtx: CanvasRenderingContext2D,
+    camX: number,
+    camY: number,
+    viewArtW: number,
+    viewArtH: number,
+    scale: number,
+    maxY: number,
+  ): void {
+    const startIdx = this.renderCursor;
+    const len = this.puffs.length;
+    while (this.renderCursor < len && this.puffs[this.renderCursor].groundSy < maxY) {
+      this.renderCursor++;
+    }
+    if (this.renderCursor <= startIdx) return;
+    this.renderPuffRange(
+      this.puffs,
+      startIdx,
+      this.renderCursor,
+      targetCtx,
+      camX,
+      camY,
+      viewArtW,
+      viewArtH,
+      scale,
+    );
+  }
+
   render(
     targetCtx: CanvasRenderingContext2D,
     camX: number,
@@ -428,11 +464,43 @@ export class SmokeManager {
         )
       : this.puffs;
     if (filtered.length === 0) return;
+    const sorted = [...filtered].sort((a, b) => a.groundSy - b.groundSy);
+    this.renderPuffRange(sorted, 0, sorted.length, targetCtx, camX, camY, viewArtW, viewArtH, scale);
+  }
 
+  private renderPuffRange(
+    list: readonly SmokePuff[],
+    startIdx: number,
+    endIdx: number,
+    targetCtx: CanvasRenderingContext2D,
+    camX: number,
+    camY: number,
+    viewArtW: number,
+    viewArtH: number,
+    scale: number,
+  ): void {
     const w = Math.max(1, Math.ceil(viewArtW));
     const h = Math.max(1, Math.ceil(viewArtH));
     const ox = Math.floor(camX);
     const oy = Math.floor(camY);
+
+    let minX = w;
+    let minY = h;
+    let maxX = -1;
+    let maxY = -1;
+    for (let i = startIdx; i < endIdx; i++) {
+      const p = list[i];
+      const ageFrac = p.life / p.maxLife;
+      const ri = Math.ceil(this.getRadius(p, ageFrac));
+      const cx = Math.round(p.sx - ox);
+      const cy = Math.round(p.groundSy - p.z - oy);
+      if (cx + ri < 0 || cx - ri >= w || cy + ri < 0 || cy - ri >= h) continue;
+      if (cx - ri < minX) minX = Math.max(0, cx - ri);
+      if (cx + ri > maxX) maxX = Math.min(w - 1, cx + ri);
+      if (cy - ri < minY) minY = Math.max(0, cy - ri);
+      if (cy + ri > maxY) maxY = Math.min(h - 1, cy + ri);
+    }
+    if (maxX < minX || maxY < minY) return;
 
     if (!this.imageData || this.canvas.width !== w || this.canvas.height !== h) {
       this.canvas.width = w;
@@ -442,12 +510,12 @@ export class SmokeManager {
     }
 
     const buf = this.pixelBuf!;
-    buf.fill(0);
+    for (let py = minY; py <= maxY; py++) {
+      buf.fill(0, py * w + minX, py * w + maxX + 1);
+    }
 
-    // Draw back-to-front by isometric floor depth so lower/closer puffs overlap cleanly
-    const sorted = [...filtered].sort((a, b) => a.groundSy - b.groundSy);
-
-    for (const p of sorted) {
+    for (let i = startIdx; i < endIdx; i++) {
+      const p = list[i];
       const ageFrac = p.life / p.maxLife;
       const r = this.getRadius(p, ageFrac);
 
@@ -464,10 +532,10 @@ export class SmokeManager {
       const cx = Math.round(p.sx - ox);
       const cy = Math.round(p.groundSy - p.z - oy);
       const ri = Math.ceil(r);
-      const x0 = Math.max(0, cx - ri);
-      const x1 = Math.min(w - 1, cx + ri);
-      const y0 = Math.max(0, cy - ri);
-      const y1 = Math.min(h - 1, cy + ri);
+      const x0 = Math.max(minX, cx - ri);
+      const x1 = Math.min(maxX, cx + ri);
+      const y0 = Math.max(minY, cy - ri);
+      const y1 = Math.min(maxY, cy + ri);
       if (x0 > x1 || y0 > y1) continue;
 
       const warmFactor = p.life < 0.45 ? 1 - p.life / 0.45 : 0;
@@ -511,7 +579,9 @@ export class SmokeManager {
       }
     }
 
-    this.ctx.putImageData(this.imageData, 0, 0);
+    const dw = maxX - minX + 1;
+    const dh = maxY - minY + 1;
+    this.ctx.putImageData(this.imageData, 0, 0, minX, minY, dw, dh);
 
     const fracX = (ox - camX) * scale;
     const fracY = (oy - camY) * scale;
@@ -520,14 +590,14 @@ export class SmokeManager {
     targetCtx.globalAlpha = 0.66;
     targetCtx.drawImage(
       this.canvas,
-      0,
-      0,
-      w,
-      h,
-      Math.round(fracX),
-      Math.round(fracY),
-      w * scale,
-      h * scale,
+      minX,
+      minY,
+      dw,
+      dh,
+      Math.round(fracX + minX * scale),
+      Math.round(fracY + minY * scale),
+      dw * scale,
+      dh * scale,
     );
     targetCtx.restore();
   }

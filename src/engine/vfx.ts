@@ -1,7 +1,7 @@
 import {
   PAL,
   clearFrame,
-  composite,
+  compositeRect,
   createFrame,
   createFx,
   type PixelFxFrame,
@@ -115,9 +115,13 @@ export class VfxManager {
   private active: ActiveFx[] = [];
   private frame: PixelFxFrame | null = null;
   private imageData: ImageData | null = null;
+  private out32: Uint32Array | null = null;
   private canvas: HTMLCanvasElement;
   private ctx: CanvasRenderingContext2D;
   private seedSeq = 1;
+  private overSorted: ActiveFx[] = [];
+  private overCursor = 0;
+  private scratchList: ActiveFx[] = [];
 
   constructor() {
     this.canvas = document.createElement("canvas");
@@ -845,25 +849,59 @@ export class VfxManager {
     return true;
   }
 
-  render(
+  beginOverPass(): void {
+    this.overSorted.length = 0;
+    for (let i = 0; i < this.active.length; i++) {
+      const item = this.active[i];
+      if (item.bucket === "over") {
+        this.overSorted.push(item);
+      }
+    }
+    if (this.overSorted.length > 1) {
+      this.overSorted.sort((a, b) => a.sortY - b.sortY);
+    }
+    this.overCursor = 0;
+  }
+
+  renderOverUpTo(
     targetCtx: CanvasRenderingContext2D,
     camX: number,
     camY: number,
     viewArtW: number,
     viewArtH: number,
     scale: number,
-    bucket: VfxBucket,
-    sortFilter?: VfxSortFilter,
+    maxY: number,
   ): void {
-    let hasMatch = false;
-    for (const item of this.active) {
-      if (this.matchesFilter(item, bucket, sortFilter)) {
-        hasMatch = true;
-        break;
-      }
+    const startIdx = this.overCursor;
+    const len = this.overSorted.length;
+    while (this.overCursor < len && this.overSorted[this.overCursor].sortY < maxY) {
+      this.overCursor++;
     }
-    if (!hasMatch) return;
+    if (this.overCursor <= startIdx) return;
+    this.renderBatch(
+      this.overSorted,
+      startIdx,
+      this.overCursor,
+      targetCtx,
+      camX,
+      camY,
+      viewArtW,
+      viewArtH,
+      scale,
+    );
+  }
 
+  private renderBatch(
+    items: readonly ActiveFx[],
+    startIdx: number,
+    endIdx: number,
+    targetCtx: CanvasRenderingContext2D,
+    camX: number,
+    camY: number,
+    viewArtW: number,
+    viewArtH: number,
+    scale: number,
+  ): void {
     const w = Math.max(1, Math.ceil(viewArtW));
     const h = Math.max(1, Math.ceil(viewArtH));
     const ox = Math.floor(camX);
@@ -874,21 +912,27 @@ export class VfxManager {
       this.canvas.width = w;
       this.canvas.height = h;
       this.imageData = this.ctx.createImageData(w, h);
+      this.out32 = new Uint32Array(this.imageData.data.buffer);
     } else {
       this.frame.ox = ox;
       this.frame.oy = oy;
       clearFrame(this.frame);
     }
 
-    for (const item of this.active) {
-      if (this.matchesFilter(item, bucket, sortFilter)) {
-        item.instance.draw(this.frame);
-      }
+    for (let i = startIdx; i < endIdx; i++) {
+      items[i].instance.draw(this.frame);
     }
 
-    const img = this.imageData!;
-    composite(this.frame, img.data, null, 1.0);
-    this.ctx.putImageData(img, 0, 0);
+    const x0 = this.frame.dirtyX0;
+    const y0 = this.frame.dirtyY0;
+    const x1 = this.frame.dirtyX1;
+    const y1 = this.frame.dirtyY1;
+    if (x1 < x0 || y1 < y0) return;
+
+    compositeRect(this.frame, this.out32!, x0, y0, x1, y1, 1.0);
+    const dw = x1 - x0 + 1;
+    const dh = y1 - y0 + 1;
+    this.ctx.putImageData(this.imageData!, 0, 0, x0, y0, dw, dh);
 
     const fracX = (ox - camX) * scale;
     const fracY = (oy - camY) * scale;
@@ -896,15 +940,46 @@ export class VfxManager {
     targetCtx.imageSmoothingEnabled = false;
     targetCtx.drawImage(
       this.canvas,
-      0,
-      0,
-      w,
-      h,
-      Math.round(fracX),
-      Math.round(fracY),
-      w * scale,
-      h * scale,
+      x0,
+      y0,
+      dw,
+      dh,
+      Math.round(fracX + x0 * scale),
+      Math.round(fracY + y0 * scale),
+      dw * scale,
+      dh * scale,
     );
     targetCtx.restore();
+  }
+
+  render(
+    targetCtx: CanvasRenderingContext2D,
+    camX: number,
+    camY: number,
+    viewArtW: number,
+    viewArtH: number,
+    scale: number,
+    bucket: VfxBucket,
+    sortFilter?: VfxSortFilter,
+  ): void {
+    this.scratchList.length = 0;
+    for (let i = 0; i < this.active.length; i++) {
+      const item = this.active[i];
+      if (this.matchesFilter(item, bucket, sortFilter)) {
+        this.scratchList.push(item);
+      }
+    }
+    if (this.scratchList.length === 0) return;
+    this.renderBatch(
+      this.scratchList,
+      0,
+      this.scratchList.length,
+      targetCtx,
+      camX,
+      camY,
+      viewArtW,
+      viewArtH,
+      scale,
+    );
   }
 }

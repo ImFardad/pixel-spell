@@ -4,62 +4,52 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>SpellStack — Wizard Movement Sandbox</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link href="https://fonts.googleapis.com/css2?family=Silkscreen:wght@400;700&display=swap" rel="stylesheet" />
   </head>
   <body>
     <canvas id="game"></canvas>
 
     <div class="hud top-left">
       <div class="title">SpellStack <span class="badge" id="net-badge">LAN · CONNECTING</span></div>
-      <div class="controls">
-        <span><kbd>WASD</kbd> / <kbd>Arrows</kbd> Move</span>
-        <span><kbd>Mouse</kbd> Aim 360°</span>
-        <span><kbd>LMB</kbd> Left Hand</span>
-        <span><kbd>RMB</kbd> Right Hand</span>
-        <span><kbd>E</kbd> + Click Mode</span>
-        <span><kbd>Shift</kbd> Chest Ability</span>
-        <span><kbd>R</kbd> Turntable: <strong id="turntable-state">OFF</strong></span>
-      </div>
-    </div>
-
-    <div class="hud bottom-left spell-menu" id="spell-menu">
-      <div class="menu-title">HAND SPELLS · TAP SPAM / HOLD CHARGE</div>
-      <div class="hand-block">
-        <div class="hand-row">
-          <span class="hand-label"><kbd>LMB</kbd> Left</span>
-          <div class="pill-group" data-hand="left"></div>
-        </div>
-        <div class="cap-row" id="cap-row-left">
-          <button type="button" class="mode-badge" id="mode-left"></button>
-          <div class="cap-track"><div class="cap-fill" id="cap-fill-left"></div></div>
-          <span class="cap-status" id="cap-status-left">100%</span>
-        </div>
-      </div>
-      <div class="hand-block">
-        <div class="hand-row">
-          <span class="hand-label"><kbd>RMB</kbd> Right</span>
-          <div class="pill-group" data-hand="right"></div>
-        </div>
-        <div class="cap-row" id="cap-row-right">
-          <button type="button" class="mode-badge" id="mode-right"></button>
-          <div class="cap-track"><div class="cap-fill" id="cap-fill-right"></div></div>
-          <span class="cap-status" id="cap-status-right">100%</span>
-        </div>
-      </div>
-      <div class="hand-block">
-        <div class="hand-row">
-          <span class="hand-label"><kbd>Shift</kbd> Chest</span>
-          <div class="pill-group" data-shift="true"></div>
-        </div>
-      </div>
     </div>
 
     <div class="hud bottom-center" id="shift-hud">
-      <div class="bar-label">
-        <span id="shift-label">ARCANE BLINK</span>
-        <span id="blink-status">READY</span>
-      </div>
+      <div class="shift-icon-slot" id="shift-icon-slot"></div>
       <div class="bar-track">
         <div class="bar-fill" id="blink-fill"></div>
+      </div>
+    </div>
+
+    <div class="hud mode-ring mode-ring-left" id="mode-ring-left" aria-hidden="true"></div>
+    <div class="hud mode-ring mode-ring-right" id="mode-ring-right" aria-hidden="true"></div>
+
+    <div class="customize-overlay hidden" id="customize-overlay" role="dialog" aria-modal="true" aria-label="Customize">
+      <div class="customize-panel" id="customize-panel">
+        <button type="button" class="customize-close" id="customize-close" title="Close (Tab / Esc)">✕</button>
+        <div class="customize-layout">
+          <div class="customize-top">
+            <div class="hat-swatch-row" id="customize-hat-colors"></div>
+          </div>
+          <div class="customize-middle">
+            <div class="customize-side">
+              <kbd>LMB</kbd>
+              <div class="customize-icon-grid" id="customize-left-hand"></div>
+            </div>
+            <div class="customize-stage">
+              <canvas id="customize-preview" width="260" height="280"></canvas>
+            </div>
+            <div class="customize-side">
+              <kbd>RMB</kbd>
+              <div class="customize-icon-grid" id="customize-right-hand"></div>
+            </div>
+          </div>
+          <div class="customize-bottom">
+            <kbd>SHIFT</kbd>
+            <div class="customize-ability-row" id="customize-shift-ability"></div>
+          </div>
+        </div>
       </div>
     </div>
 
